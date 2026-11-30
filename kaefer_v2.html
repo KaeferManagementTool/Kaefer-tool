@@ -9069,12 +9069,16 @@ function scfRenderBubbles() {
     return d >= SCF.weekPick.from && d <= SCF.weekPick.to;
   });
 
-  // Build the bubbles HTML
+  // Build the bubbles HTML. v131: bubbles now take an `onClick` and `active` flag — clicking
+  // an area bubble toggles a filter on the list below (switches to Active tab automatically),
+  // clicking a status bubble (TOTAL ACTIVE / PENDING / DISMANTLED) jumps to that tab.
   const bubble = (opts) => {
-    const { label, color, border, big, sub, extra, textColor } = opts;
-    return `<div style="display:flex;flex-direction:column;align-items:center;min-width:118px">
+    const { label, color, border, big, sub, extra, textColor, onClick, active } = opts;
+    const clickable = !!onClick;
+    const ring = active ? `box-shadow:0 0 0 4px ${color}, 0 0 0 6px #fff, 0 4px 14px rgba(0,0,0,.25);transform:scale(1.04)` : 'box-shadow:0 2px 6px rgba(0,0,0,.15)';
+    return `<div ${clickable?`onclick="${onClick}"`:''} style="display:flex;flex-direction:column;align-items:center;min-width:118px;${clickable?'cursor:pointer':''};transition:transform .15s" ${clickable?'onmouseover="this.style.transform=\'translateY(-2px)\'" onmouseout="this.style.transform=\'translateY(0)\'"':''}>
       <div style="font-size:9px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;padding:2px 10px;background:#fff;border:2px solid ${border||color};border-radius:12px;color:${border||color};margin-bottom:-10px;position:relative;z-index:2;white-space:nowrap">${label}</div>
-      <div style="width:118px;height:118px;border-radius:50%;background:${color};color:${textColor||'#fff'};display:flex;flex-direction:column;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,.15);padding:4px;text-align:center">
+      <div style="width:118px;height:118px;border-radius:50%;background:${color};color:${textColor||'#fff'};display:flex;flex-direction:column;align-items:center;justify-content:center;${ring};padding:4px;text-align:center;transition:box-shadow .15s,transform .15s">
         <div style="font-size:19px;font-weight:800;line-height:1">${big}</div>
         <div style="font-size:10px;opacity:.9;margin-top:3px">${sub}</div>
         ${extra ? `<div style="font-size:9px;opacity:.85;margin-top:2px;line-height:1.3">${extra}</div>` : ''}
@@ -9082,19 +9086,28 @@ function scfRenderBubbles() {
     </div>`;
   };
 
+  const currentTab = SCF.tab;
+  const areaFilter = SCF.areaFilter || '';
+
   const mainBubbles = [
-    bubble({ label:'TOTAL ACTIVE', color:'#1a1a1a', big: toTons(sumKg(active)) + ' t', sub: active.length + ' scaffolds' }),
-    bubble({ label:'LONG-TERM', color:'#ef6c00', big: toTons(sumKg(longTerm)) + ' t', sub: longTerm.length + ' scaffolds', extra: '≥' + SCF_LONGTERM_DAYS + ' days standing' }),
-    bubble({ label:'PENDING', color:'#e65100', big: toTons(sumKg(pending)) + ' t', sub: pending.length + ' scaffolds' }),
-    bubble({ label:'DISMANTLED', color:'#607d8b', big: toTons(sumKg(dismantled)) + ' t', sub: dismantled.length + ' total' })
+    bubble({ label:'TOTAL ACTIVE', color:'#1a1a1a', big: toTons(sumKg(active)) + ' t', sub: active.length + ' scaffolds',
+             onClick: `scfJumpToTab('active')`, active: currentTab==='active' && !areaFilter }),
+    bubble({ label:'LONG-TERM', color:'#ef6c00', big: toTons(sumKg(longTerm)) + ' t', sub: longTerm.length + ' scaffolds', extra: '≥' + SCF_LONGTERM_DAYS + ' days standing',
+             onClick: `scfJumpToLongTerm()`, active: currentTab==='active' && SCF.longTermOnly }),
+    bubble({ label:'PENDING', color:'#e65100', big: toTons(sumKg(pending)) + ' t', sub: pending.length + ' scaffolds',
+             onClick: `scfJumpToTab('pending')`, active: currentTab==='pending' }),
+    bubble({ label:'DISMANTLED', color:'#607d8b', big: toTons(sumKg(dismantled)) + ' t', sub: dismantled.length + ' total',
+             onClick: `scfJumpToTab('dismantled')`, active: currentTab==='dismantled' })
   ];
 
   return `<div style="padding:14px;background:linear-gradient(135deg,#fafafa,#eceff1);border-bottom:1px solid var(--line)">
-    <p style="margin:0 0 14px;font-size:11px;color:var(--mute);text-align:center">Scaffold activity at a glance — tonnage and count by status & plant area.</p>
+    <p style="margin:0 0 14px;font-size:11px;color:var(--mute);text-align:center">Scaffold activity at a glance — <b>click a bubble</b> to filter the list below. Tonnage and count by status & plant area.</p>
     <div style="display:flex;flex-wrap:wrap;gap:14px;justify-content:center;align-items:flex-start">
       ${mainBubbles.join('')}
       ${areaBubbles.length ? '<div style="width:1px;align-self:stretch;background:var(--line);margin:0 4px"></div>' : ''}
-      ${areaBubbles.map(a => bubble({ label: a.label, color: a.color, big: toTons(sumKg(a.list)) + ' t', sub: a.list.length + ' scaffolds' })).join('')}
+      ${areaBubbles.map(a => bubble({ label: a.label, color: a.color, big: toTons(sumKg(a.list)) + ' t', sub: a.list.length + ' scaffolds',
+          onClick: `scfFilterByArea('${a.label.replace(/'/g,"\\'")}')`,
+          active: currentTab==='active' && areaFilter === a.label })).join('')}
     </div>
     <div style="display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px;font-size:12px">
       <span style="font-weight:700;color:#333">Weekly Dismantled:</span>
@@ -9120,6 +9133,19 @@ function scfRenderBody() {
   }
 
   let list = SCF[SCF.tab] || [];
+  // v131: bubble-driven filters — Area filter (from clicking an area bubble), Long-term flag
+  // (from clicking the LONG-TERM bubble). Only meaningful on the Active tab; cleared when
+  // switching tabs via scfJumpToTab.
+  const areaFilter = SCF.areaFilter || '';
+  if (areaFilter && SCF.tab === 'active' && typeof scfDetectArea === 'function') {
+    list = list.filter(x => scfDetectArea(x) === areaFilter);
+  }
+  if (SCF.longTermOnly && SCF.tab === 'active') {
+    list = list.filter(x => {
+      const d = scfDaysSinceErect(x);
+      return d != null && d >= SCF_LONGTERM_DAYS;
+    });
+  }
   const s = (SCF.search || '').toLowerCase().trim();
   if (s) {
     list = list.filter(x =>
@@ -9129,13 +9155,59 @@ function scfRenderBody() {
     );
   }
 
+  // Filter chip — tells the user WHY the list is reduced, with a one-click clear.
+  let chip = '';
+  if (areaFilter || SCF.longTermOnly) {
+    const labels = [];
+    if (areaFilter)       labels.push('Area: <b>' + escHtml(areaFilter) + '</b>');
+    if (SCF.longTermOnly) labels.push('<b>Long-term only</b>');
+    chip = `<div style="margin-bottom:12px;padding:8px 14px;background:#fff3e0;border:1px solid #ffb74d;border-radius:20px;display:inline-flex;align-items:center;gap:10px;font-size:12px;color:#5d4037">
+      <span>${labels.join(' · ')} · ${list.length} match${list.length===1?'':'es'}</span>
+      <button onclick="scfClearFilters()" style="background:#e65100;color:#fff;border:0;border-radius:12px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer">✕ Clear filter</button>
+    </div>`;
+  }
+
   if (!list.length) {
     const emptyMsg = SCF.tab === 'pending' ? 'No scaffolds awaiting approval' : SCF.tab === 'active' ? 'No scaffolds in service' : 'No dismantled scaffolds';
-    wrap.innerHTML = `<div style="padding:40px;text-align:center;color:var(--mute)"><div style="font-size:34px">🏗</div><p style="margin:10px 0 0;font-weight:600">${emptyMsg}</p>${s?'<p style="font-size:11px;margin-top:6px">...matching "'+escHtml(s)+'"</p>':''}</div>`;
+    wrap.innerHTML = chip + `<div style="padding:40px;text-align:center;color:var(--mute)"><div style="font-size:34px">🏗</div><p style="margin:10px 0 0;font-weight:600">${emptyMsg}</p>${s?'<p style="font-size:11px;margin-top:6px">...matching "'+escHtml(s)+'"</p>':''}</div>`;
     return;
   }
 
-  wrap.innerHTML = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px">' + list.map(scfCardHtml).join('') + '</div>';
+  wrap.innerHTML = chip + '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px">' + list.map(scfCardHtml).join('') + '</div>';
+}
+
+// v131: bubble-click handlers.
+function scfFilterByArea(area) {
+  // Toggle off if same area clicked again
+  if (SCF.areaFilter === area && SCF.tab === 'active') {
+    SCF.areaFilter = '';
+  } else {
+    SCF.areaFilter = area;
+    SCF.longTermOnly = false;   // clear the other filter so one isn't quietly stacked
+    SCF.tab = 'active';          // area bubbles come from active scaffolds
+  }
+  scfRender();
+}
+function scfJumpToTab(tab) {
+  SCF.tab = tab;
+  SCF.areaFilter = '';
+  SCF.longTermOnly = false;
+  scfRender();
+}
+function scfJumpToLongTerm() {
+  if (SCF.tab === 'active' && SCF.longTermOnly) {
+    SCF.longTermOnly = false;
+  } else {
+    SCF.longTermOnly = true;
+    SCF.areaFilter = '';
+    SCF.tab = 'active';
+  }
+  scfRender();
+}
+function scfClearFilters() {
+  SCF.areaFilter = '';
+  SCF.longTermOnly = false;
+  scfRender();
 }
 
 function scfCardHtml(s) {

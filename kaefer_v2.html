@@ -3098,6 +3098,18 @@ async function hrPromoteNext() {
   }
   HR.viewMode = 'current';
   hrSetActiveSet();
+  // v131: also advance the Time Sheet's weekStart if it's still pointing at an older week —
+  // otherwise the newly-promoted jobs (dated this week) sit "invisible" behind an old TS week.
+  try {
+    const firstDated = (HR.current || []).find(r => r && r.date);
+    if (firstDated && typeof tsMondayOf === 'function' && typeof TS !== 'undefined') {
+      const mon = tsMondayOf(firstDated.date);
+      if (TS.weekStart !== mon) {
+        TS.weekStart = mon;
+        if (typeof tsSaveCurrent === 'function') tsSaveCurrent();
+      }
+    }
+  } catch (e) { /* non-fatal */ }
   render_hours(document.getElementById('stage'), null);
   // Flush the push NOW — don't trust the 1.5s debounce to survive a tab close / page nav.
   // If the push fails (offline, backend down), tell the user clearly so they don't assume it synced.
@@ -9796,14 +9808,39 @@ function tsCollectHrJobs() {
   });
 }
 
-// How many ticked jobs sit on each day? Used to badge the day tabs. A job with a 2nd day counts on both.
+// How many ticked jobs sit on each day OF THE TS WEEK? Used to badge the day tabs. A job with a 2nd day counts on both.
+// v131: now filters by TS.weekStart like tsCollectHrJobs does — otherwise the counter said "4 jobs on MON"
+// while the list panel underneath (date-filtered) showed none, which looked like a bug but was actually a
+// week-misalignment.  If a job's date is outside the TS week it's not counted here either.
 function tsJobCountsByDay() {
   const out = { mon:0, tue:0, wed:0, thu:0, fri:0, sat:0, sun:0 };
+  const ws = TS.weekStart;
+  const we = ws ? tsSundayOf(ws) : null;
   (HR.rows || []).filter(r => r && r.onTs).forEach(r => {
+    // Match the date gate used by tsCollectHrJobs: undated rows always count, dated rows must be in this TS week.
+    if (r.date && ws && we && (r.date < ws || r.date > we)) return;
     if (r.day && out[r.day] != null) out[r.day]++;
     if (r.day2 && r.day2 !== r.day && out[r.day2] != null) out[r.day2]++;
   });
   return out;
+}
+
+// Does HR have ticked jobs for a day OTHER than the TS week — i.e. is TS.weekStart stale?
+// Returns the Monday ISO of the week where the ticked jobs actually live, or '' if there isn't one.
+function tsSuggestedWeekStart() {
+  const ws = TS.weekStart;
+  const we = ws ? tsSundayOf(ws) : null;
+  const strayDates = {};
+  (HR.rows || []).filter(r => r && r.onTs && r.date).forEach(r => {
+    if (!ws || !we || r.date < ws || r.date > we) {
+      const mon = tsMondayOf(r.date);
+      strayDates[mon] = (strayDates[mon] || 0) + 1;
+    }
+  });
+  // Pick the Monday with the most ticked jobs
+  let best = '', bestN = 0;
+  Object.keys(strayDates).forEach(k => { if (strayDates[k] > bestN) { best = k; bestN = strayDates[k]; } });
+  return best;
 }
 
 function tsSelectDay(d) {
@@ -9836,13 +9873,28 @@ function tsRenderBody() {
     });
   }
   if (!jobKeys.length) {
+    // v131: if HR has ticked jobs on a DIFFERENT week than TS is currently viewing, offer a 1-click jump.
+    // This is the usual cause of "I ticked 4 for Monday but Time Sheet shows nothing" after a promote —
+    // TS.weekStart stayed on the old week while HR dates moved forward.
+    const stray = (typeof tsSuggestedWeekStart === 'function') ? tsSuggestedWeekStart() : '';
+    let strayBanner = '';
+    if (stray) {
+      strayBanner = `
+        <div style="margin:14px auto 0;padding:12px 16px;background:#fff3e0;border:1px solid #ffb74d;border-radius:6px;max-width:520px;color:#5d4037">
+          <b>Your Hours Register has ticked jobs dated ${tsFmtDisplay(stray)}</b> — that's a different week to what the Time Sheet is showing (${tsFmtDisplay(TS.weekStart)}).
+          <div style="margin-top:8px">
+            <button class="btn" style="background:#e65100" onclick="tsSetWeek('${stray}')">→ Jump to week of ${tsFmtDisplay(stray)}</button>
+          </div>
+        </div>`;
+    }
     const msg = TS.selectedDay
-      ? 'No jobs tagged for ' + TS_DAYS_UP[TS_DAYS.indexOf(TS.selectedDay)] + '. In Hours Register, set the Day column on each ticked job to one of MON..SUN.'
+      ? 'No jobs tagged for ' + TS_DAYS_UP[TS_DAYS.indexOf(TS.selectedDay)] + ' in this week. In Hours Register, set the Day column on each ticked job to one of MON..SUN.'
       : 'Go to the <b>Hours Register</b>, tick the <b>📝 TS</b> box on any job that belongs on the Rio Tinto time sheet for this week.';
     wrap.innerHTML = `<div style="padding:40px 20px;text-align:center;background:#fafafa;border:2px dashed var(--line);border-radius:var(--r-md);color:#555">
       <div style="font-size:40px;margin-bottom:10px">📝</div>
       <h3 style="margin:0 0 6px">No jobs ${TS.selectedDay ? 'for this day' : 'ticked for the time sheet'}</h3>
       <p style="color:var(--mute);margin:0">${msg}</p>
+      ${strayBanner}
     </div>`;
     return;
   }

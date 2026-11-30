@@ -9300,7 +9300,8 @@ function scfDetailActions(tab) {
   }
   let html = `<button class="btn-ghost" onclick="scfPrintDetail()">🖨 Print</button><div style="flex:1"></div>`;
   if (tab === 'pending') {
-    html += `<button class="btn-ghost" style="color:var(--err)" onclick="scfAction('reject')">Reject</button>
+    html += `<button class="btn-ghost" style="color:#1565c0" onclick="SCF.editMode=true;scfRenderDetail()">✎ Edit gear list</button>
+      <button class="btn-ghost" style="color:var(--err)" onclick="scfAction('reject')">Reject</button>
       <button class="btn" style="background:#2e7d32" onclick="scfAction('approve')">✓ Approve</button>`;
   } else if (tab === 'active') {
     html += `<button class="btn-ghost" style="color:#1565c0" onclick="SCF.editMode=true;scfRenderDetail()">✎ Edit</button>
@@ -9316,8 +9317,20 @@ function scfDetailActions(tab) {
 function scfAction(action) {
   if (!SCF.openDetail) return;
   const scaff = SCF.openDetail.scaffold;
+  // v131: approve needs an Area — the backend rejects the call otherwise with
+  // "Action failed: Area is required when approving". Prompt for it, pre-filling from
+  // whatever's stored on the scaffold (area or location).
+  if (action === 'approve') {
+    const existing = scaff.area || scaff.location || '';
+    const area = prompt('Area for ' + scaff.tag + ' (required by Rio Tinto):\n\nExamples: Yarwun Precip, Yarwun Digestion, Yarwun Powerhouse, etc.', existing);
+    if (area === null) return;                         // user hit Cancel
+    const clean = String(area).trim();
+    if (!clean) { alert('Area is required to approve a scaffold.'); return; }
+    if (!confirm('Approve ' + scaff.tag + ' (' + clean + ') and move to In Service register?')) return;
+    scfSendAction('approve', { area: clean });
+    return;
+  }
   const msgs = {
-    approve: 'Approve '+scaff.tag+' and move to In Service register?',
     reject:  'Permanently delete the pending submission for '+scaff.tag+'?',
     restore: 'Restore '+scaff.tag+' to In Service?'
   };

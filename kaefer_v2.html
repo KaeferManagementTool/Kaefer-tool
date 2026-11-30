@@ -9420,37 +9420,57 @@ function scfSaveEdit() {
   const cleaned = {};
   Object.keys(SCF.editQty).forEach(k => { const q = Number(SCF.editQty[k])||0; if (q > 0) cleaned[k] = q; });
   const details = SCF.editDetails || {};
-  // v131: a null id means this is a brand-new scaffold from scfNewScaffold — hit the
-  // Worker's `scaffold_manual_add` endpoint. For existing scaffolds, keep using the
-  // `scaffold_action`/`subAction:'edit'` envelope that's already working.
+  // v131: the Cloudflare Worker exposes TWO separate top-level actions for this flow:
+  //   - scaffold_manual_add → body: {action, data: {tag, location, area, erectedBy, dateErected, notes, quantities, totalItems, totalWeightKg}}
+  //   - scaffold_edit       → body: {action, id, fromTab, fields: {tag, location, area, erectedBy, dateErected, notes, quantities}}
+  // Neither is a subAction of `scaffold_action` (which only handles approve/reject/restore/dismantle/delete).
+  // Earlier revs sent subAction:'edit' which the backend silently rejected with the generic "Missing action or id".
   const isNew = SCF.openDetail.isNew || !scaff.id;
   if (isNew) {
-    if (!(details.tag || '').trim()) { alert('Tag is required for a new scaffold.'); return; }
+    if (!(details.tag || '').trim())      { alert('Tag is required for a new scaffold.'); return; }
     if (!(details.location || '').trim()) { alert('Location is required for a new scaffold.'); return; }
+    if (!(details.area || '').trim())     { alert('Area is required for a new scaffold.'); return; }
   }
+  // Compute totals for manual_add — the Worker stores these alongside the quantities map
+  let totalItems = 0, totalWeightKg = 0;
+  Object.keys(cleaned).forEach(cid => {
+    const n = cleaned[cid] || 0;
+    totalItems += n;
+    const comp = (typeof SCF_LOOKUP !== 'undefined') ? SCF_LOOKUP[cid] : null;
+    if (comp) totalWeightKg += n * (comp.kg || 0);
+  });
+  totalWeightKg = parseFloat(totalWeightKg.toFixed(2));
+
   const payload = isNew ? {
     action: 'scaffold_manual_add',
-    tag:         (details.tag         || '').trim(),
-    location:    (details.location    || '').trim(),
-    area:        (details.area        || '').trim(),
-    erectedBy:   (details.erectedBy   || '').trim(),
-    dateErected: (details.dateErected || '').trim(),
-    notes:       (details.notes       || '').trim(),
-    quantities:  cleaned,
-    // Add straight to whichever tab the user was viewing (defaults to active for a fresh entry)
-    targetTab:   SCF.openDetail.tab || 'active'
+    data: {
+      tag:         (details.tag         || '').trim(),
+      location:    (details.location    || '').trim(),
+      area:        (details.area        || '').trim(),
+      erectedBy:   (details.erectedBy   || 'Kaefer').trim(),
+      dateErected: (details.dateErected || '').trim(),
+      notes:       (details.notes       || '').trim(),
+      quantities:  cleaned,
+      totalItems:  totalItems,
+      totalWeightKg: totalWeightKg,
+      failed: false,
+      failedReason: ''
+    }
   } : {
-    action: 'scaffold_action',
-    subAction: 'edit',
+    action: 'scaffold_edit',
     id: scaff.id,
     fromTab: SCF.openDetail.tab,
-    quantities: cleaned,
-    tag:         (details.tag         || '').trim(),
-    location:    (details.location    || '').trim(),
-    area:        (details.area        || '').trim(),
-    erectedBy:   (details.erectedBy   || '').trim(),
-    dateErected: (details.dateErected || '').trim(),
-    notes:       (details.notes       || '').trim()
+    fields: {
+      tag:         (details.tag         || '').trim(),
+      location:    (details.location    || '').trim(),
+      area:        (details.area        || '').trim(),
+      erectedBy:   (details.erectedBy   || '').trim(),
+      dateErected: (details.dateErected || '').trim(),
+      notes:       (details.notes       || '').trim(),
+      quantities:  cleaned,
+      totalItems:  totalItems,
+      totalWeightKg: totalWeightKg
+    }
   };
   fetch(u, { method:'POST', redirect:'follow', headers:{'Content-Type':'text/plain'}, body: JSON.stringify(payload) })
     .then(r => r.json())

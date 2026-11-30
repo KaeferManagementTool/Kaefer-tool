@@ -9170,6 +9170,7 @@ function scfOpenDetail(id) {
   SCF.openDetail = { tab: SCF.tab, scaffold };
   SCF.editMode = false;
   SCF.editQty = Object.assign({}, scaffold.quantities || {});
+  SCF.editDetails = scfSnapshotDetails(scaffold);
   scfRenderDetail();
 }
 
@@ -9177,7 +9178,21 @@ function scfCloseDetail() {
   SCF.openDetail = null;
   SCF.editMode = false;
   SCF.editQty = {};
+  SCF.editDetails = {};
   const m = document.getElementById('scf-detail-modal'); if (m) m.remove();
+}
+
+// Snapshot the editable scaffold fields so cancelling an edit reverts cleanly.
+// Keep this in one place — the Save path reads the same keys.
+function scfSnapshotDetails(scaffold) {
+  return {
+    tag:         scaffold.tag         || '',
+    location:    scaffold.location    || '',
+    area:        scaffold.area        || '',
+    erectedBy:   scaffold.erectedBy   || '',
+    dateErected: scaffold.dateErected || '',
+    notes:       scaffold.notes       || ''
+  };
 }
 
 function scfRenderDetail() {
@@ -9223,10 +9238,26 @@ function scfRenderDetail() {
       <div style="overflow-y:auto;flex:1">
         <div style="padding:14px;background:#fafafa;border-bottom:1px solid var(--line)">
           <table style="width:100%;font-size:12px"><tbody>
-            <tr><td style="padding:3px 0;color:var(--mute);width:120px">Location</td><td>${escHtml(scaffold.location||'—')}</td></tr>
-            <tr><td style="padding:3px 0;color:var(--mute)">Erected by</td><td><b>${escHtml(scaffold.erectedBy||'—')}</b></td></tr>
-            <tr><td style="padding:3px 0;color:var(--mute)">Date erected</td><td>${fdDisplay(scaffold.dateErected)}</td></tr>
-            ${scaffold.notes?'<tr><td style="padding:3px 0;color:var(--mute)">Notes</td><td>'+escHtml(scaffold.notes)+'</td></tr>':''}
+            ${SCF.editMode ? `
+              <tr><td style="padding:4px 0;color:var(--mute);width:120px">Tag</td>
+                <td><input type="text" value="${escHtml(SCF.editDetails.tag)}" oninput="SCF.editDetails.tag=this.value" style="width:100%;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px"></td></tr>
+              <tr><td style="padding:4px 0;color:var(--mute)">Location</td>
+                <td><input type="text" value="${escHtml(SCF.editDetails.location)}" oninput="SCF.editDetails.location=this.value" style="width:100%;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px"></td></tr>
+              <tr><td style="padding:4px 0;color:var(--mute)">Area</td>
+                <td><input type="text" value="${escHtml(SCF.editDetails.area)}" oninput="SCF.editDetails.area=this.value" placeholder="e.g. Yarwun Precip, Digestion, Powerhouse" style="width:100%;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px"></td></tr>
+              <tr><td style="padding:4px 0;color:var(--mute)">Erected by</td>
+                <td><input type="text" value="${escHtml(SCF.editDetails.erectedBy)}" oninput="SCF.editDetails.erectedBy=this.value" style="width:100%;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px"></td></tr>
+              <tr><td style="padding:4px 0;color:var(--mute)">Date erected</td>
+                <td><input type="date" value="${escHtml(SCF.editDetails.dateErected)}" oninput="SCF.editDetails.dateErected=this.value" style="padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px"></td></tr>
+              <tr><td style="padding:4px 0;color:var(--mute);vertical-align:top">Notes</td>
+                <td><textarea oninput="SCF.editDetails.notes=this.value" rows="2" style="width:100%;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px;font-family:inherit;resize:vertical">${escHtml(SCF.editDetails.notes)}</textarea></td></tr>
+            ` : `
+              <tr><td style="padding:3px 0;color:var(--mute);width:120px">Location</td><td>${escHtml(scaffold.location||'—')}</td></tr>
+              ${scaffold.area ? '<tr><td style="padding:3px 0;color:var(--mute)">Area</td><td>'+escHtml(scaffold.area)+'</td></tr>' : ''}
+              <tr><td style="padding:3px 0;color:var(--mute)">Erected by</td><td><b>${escHtml(scaffold.erectedBy||'—')}</b></td></tr>
+              <tr><td style="padding:3px 0;color:var(--mute)">Date erected</td><td>${fdDisplay(scaffold.dateErected)}</td></tr>
+              ${scaffold.notes?'<tr><td style="padding:3px 0;color:var(--mute)">Notes</td><td>'+escHtml(scaffold.notes)+'</td></tr>':''}
+            `}
             ${scaffold.submittedAt?'<tr><td style="padding:3px 0;color:var(--mute)">Submitted</td><td style="font-size:11px;color:var(--mute)">'+scfFmtDateTime(scaffold.submittedAt)+'</td></tr>':''}
             ${scaffold.approvedAt?'<tr><td style="padding:3px 0;color:var(--mute)">Approved</td><td style="font-size:11px;color:#2e7d32">'+scfFmtDateTime(scaffold.approvedAt)+'</td></tr>':''}
             ${scaffold.dismantledAt?'<tr><td style="padding:3px 0;color:var(--mute)">Dismantled</td><td style="font-size:11px;color:#c62828">'+scfFmtDateTime(scaffold.dismantledAt)+'</td></tr>':''}
@@ -9294,7 +9325,7 @@ function scfComponentsHtml(byCat) {
 
 function scfDetailActions(tab) {
   if (SCF.editMode) {
-    return `<button class="btn-ghost" onclick="SCF.editMode=false;SCF.editQty=Object.assign({},SCF.openDetail.scaffold.quantities||{});scfRenderDetail()">Cancel</button>
+    return `<button class="btn-ghost" onclick="SCF.editMode=false;SCF.editQty=Object.assign({},SCF.openDetail.scaffold.quantities||{});SCF.editDetails=scfSnapshotDetails(SCF.openDetail.scaffold);scfRenderDetail()">Cancel</button>
       <div style="flex:1"></div>
       <button class="btn" style="background:#2e7d32" onclick="scfSaveEdit()">💾 Save changes</button>`;
   }
@@ -9363,7 +9394,22 @@ function scfSaveEdit() {
   const u = SCF_WORKER_URL;
   const cleaned = {};
   Object.keys(SCF.editQty).forEach(k => { const q = Number(SCF.editQty[k])||0; if (q > 0) cleaned[k] = q; });
-  const payload = { action: 'scaffold_action', subAction: 'edit', id: scaff.id, fromTab: SCF.openDetail.tab, quantities: cleaned };
+  // v131: send the editable detail fields as well so Location/Area/Erected-by/Date/Notes/Tag
+  // changes are persisted — not just quantities.
+  const details = SCF.editDetails || {};
+  const payload = {
+    action: 'scaffold_action',
+    subAction: 'edit',
+    id: scaff.id,
+    fromTab: SCF.openDetail.tab,
+    quantities: cleaned,
+    tag:         (details.tag         || '').trim(),
+    location:    (details.location    || '').trim(),
+    area:        (details.area        || '').trim(),
+    erectedBy:   (details.erectedBy   || '').trim(),
+    dateErected: (details.dateErected || '').trim(),
+    notes:       (details.notes       || '').trim()
+  };
   fetch(u, { method:'POST', redirect:'follow', headers:{'Content-Type':'text/plain'}, body: JSON.stringify(payload) })
     .then(r => r.json())
     .then(j => {

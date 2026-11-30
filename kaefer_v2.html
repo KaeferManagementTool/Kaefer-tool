@@ -3051,7 +3051,12 @@ function hrResetNext() {
 }
 
 // Promote: archive current (if any), then move next → current. One confirm, one alert.
-function hrPromoteNext() {
+// v131: now async — flushes the sync push BEFORE reporting success, and marks ALL three
+// affected buckets (current, next, archive) dirty. Before v131 only `archive` was marked,
+// so current and next were only written to localStorage and never pushed to the cloud —
+// then the next poll would absorb stale remote data and wipe the promoted week, and a
+// race with the archive push could also wipe the archive entry (making it "disappear").
+async function hrPromoteNext() {
   if (!HR.next.length) { alert('Nothing in Next week to promote.'); return; }
   const curCount = (HR.current||[]).length;
   const msg = 'Promote Next week to Current?\n\n'
@@ -3076,6 +3081,7 @@ function hrPromoteNext() {
     });
     const archive = hrGetArchive();
     archive.unshift({ label, archivedAt: new Date().toISOString(), rows: archiveRows });
+    // hrSetArchive writes localStorage + marks `archive` dirty
     hrSetArchive(archive);
   }
   // Move next → current
@@ -3083,14 +3089,30 @@ function hrPromoteNext() {
   HR.weekLabel = HR.weekLabelNext || '';
   HR.next = [];
   HR.weekLabelNext = '';
-  // Save both buckets explicitly
-  localStorage.setItem('kaefer_v2_hours', JSON.stringify({ rows: HR.current, weekLabel: HR.weekLabel }));
-  localStorage.setItem('kaefer_v2_hours_next', JSON.stringify({ rows: HR.next, weekLabel: HR.weekLabelNext }));
+  // Save both buckets explicitly AND mark them dirty so hrSyncPushNow pushes them too
+  localStorage.setItem('kaefer_v2_hours',      JSON.stringify({ rows: HR.current, weekLabel: HR.weekLabel }));
+  localStorage.setItem('kaefer_v2_hours_next', JSON.stringify({ rows: HR.next,    weekLabel: HR.weekLabelNext }));
+  if (typeof hrSyncSchedulePush === 'function') {
+    hrSyncSchedulePush('current');
+    hrSyncSchedulePush('next');
+  }
   HR.viewMode = 'current';
   hrSetActiveSet();
   render_hours(document.getElementById('stage'), null);
+  // Flush the push NOW — don't trust the 1.5s debounce to survive a tab close / page nav.
+  // If the push fails (offline, backend down), tell the user clearly so they don't assume it synced.
+  let pushError = null;
+  if (typeof hrSyncPushNow === 'function' && typeof workerUrl === 'function' && workerUrl()) {
+    clearTimeout(HR_SYNC.pendingPushTimer);
+    try { await hrSyncPushNow(); }
+    catch (e) { pushError = (e && e.message) || String(e); }
+    if (HR_SYNC.status === 'error') pushError = HR_SYNC.statusMsg || 'push failed';
+  }
   const flipMsg = flipped ? '\n' + flipped + ' incomplete planned job' + (flipped===1?'':'s') + ' from the archived week auto-flagged as Rescheduled.' : '';
-  alert('✓ Promoted. Current week is now "' + (HR.weekLabel || '(unlabelled)') + '".' + flipMsg);
+  const syncMsg = pushError
+    ? '\n\n⚠ Cloud sync FAILED: ' + pushError + '\nThe promotion is saved locally — reopen when online and it will push automatically.'
+    : '';
+  alert('✓ Promoted. Current week is now "' + (HR.weekLabel || '(unlabelled)') + '".' + flipMsg + syncMsg);
 }
 
 function hrGetArchive() {
@@ -3098,7 +3120,9 @@ function hrGetArchive() {
 }
 function hrSetArchive(a) { localStorage.setItem('kaefer_v2_hours_archive', JSON.stringify(a)); if (typeof hrSyncSchedulePush === 'function') hrSyncSchedulePush('archive'); }
 
-function hrArchiveCurrent() {
+// v131: now async — same sync fix as hrPromoteNext. Marks current+next+archive all dirty
+// and awaits the push so the archive entry can't vanish from a race with the next poll.
+async function hrArchiveCurrent() {
   if (!HR.rows.length) { alert('Nothing to archive — the week is empty.'); return; }
   const label = HR.weekLabel || prompt('Give this week a label (e.g. WEEK 42 2026):', 'WEEK ' + new Date().toLocaleDateString('en-AU'));
   if (!label) return;
@@ -3118,18 +3142,23 @@ function hrArchiveCurrent() {
   });
   const archive = hrGetArchive();
   archive.unshift({ label, archivedAt: new Date().toISOString(), rows: archiveRows });
-  hrSetArchive(archive);
+  hrSetArchive(archive);  // writes localStorage + marks `archive` dirty
   // Clear ONLY the current week (keep Next Week untouched)
   HR.current.length = 0;
   HR.weekLabel = '';
   // If we're currently viewing the current set, re-point HR.rows at the fresh empty one
   if (HR.viewMode !== 'next') HR.rows = HR.current;
-  // Save BOTH buckets explicitly — hrSave() only writes the active one and would leave the other key stale
-  localStorage.setItem('kaefer_v2_hours', JSON.stringify({ rows: HR.current, weekLabel: HR.weekLabel }));
-  localStorage.setItem('kaefer_v2_hours_next', JSON.stringify({ rows: HR.next, weekLabel: HR.weekLabelNext }));
+  // Save BOTH buckets explicitly AND mark them dirty so the push covers them too
+  localStorage.setItem('kaefer_v2_hours',      JSON.stringify({ rows: HR.current, weekLabel: HR.weekLabel }));
+  localStorage.setItem('kaefer_v2_hours_next', JSON.stringify({ rows: HR.next,    weekLabel: HR.weekLabelNext }));
+  if (typeof hrSyncSchedulePush === 'function') {
+    hrSyncSchedulePush('current');
+    hrSyncSchedulePush('next');
+  }
   let msg = '✓ Archived "' + label + '" (' + archiveRows.length + ' rows).'
           + (flipped ? '\n' + flipped + ' incomplete planned job' + (flipped===1?'':'s') + ' auto-flagged as Rescheduled.' : '');
   // Offer to promote Next Week into Current if it has rows
+  let promoted = false;
   if (HR.next && HR.next.length) {
     const nextLbl = HR.weekLabelNext || '(unlabelled)';
     if (confirm(msg + '\n\nPromote Next Week ("' + nextLbl + '", ' + HR.next.length + ' rows) into Current Week?\n\nThe Next Week slot will be cleared after promotion.')) {
@@ -3139,15 +3168,33 @@ function hrArchiveCurrent() {
       HR.weekLabelNext = '';
       HR.viewMode = 'current';
       hrSetActiveSet();
-      // Save BOTH buckets explicitly so Daily Meeting (which reads HR.next directly) sees the cleared next-week
-      localStorage.setItem('kaefer_v2_hours', JSON.stringify({ rows: HR.current, weekLabel: HR.weekLabel }));
-      localStorage.setItem('kaefer_v2_hours_next', JSON.stringify({ rows: HR.next, weekLabel: HR.weekLabelNext }));
-      alert('✓ Promoted. Current Week is now "' + (HR.weekLabel || '(unlabelled)') + '".');
-    } else {
-      alert(msg + '\n\nNext Week left as-is.');
+      // Save BOTH buckets explicitly AND mark them dirty
+      localStorage.setItem('kaefer_v2_hours',      JSON.stringify({ rows: HR.current, weekLabel: HR.weekLabel }));
+      localStorage.setItem('kaefer_v2_hours_next', JSON.stringify({ rows: HR.next,    weekLabel: HR.weekLabelNext }));
+      if (typeof hrSyncSchedulePush === 'function') {
+        hrSyncSchedulePush('current');
+        hrSyncSchedulePush('next');
+      }
+      promoted = true;
     }
+  }
+  // Flush the push NOW instead of trusting the 1.5s debounce
+  let pushError = null;
+  if (typeof hrSyncPushNow === 'function' && typeof workerUrl === 'function' && workerUrl()) {
+    clearTimeout(HR_SYNC.pendingPushTimer);
+    try { await hrSyncPushNow(); }
+    catch (e) { pushError = (e && e.message) || String(e); }
+    if (HR_SYNC.status === 'error') pushError = HR_SYNC.statusMsg || 'push failed';
+  }
+  const syncMsg = pushError
+    ? '\n\n⚠ Cloud sync FAILED: ' + pushError + '\nSaved locally — reopen when online and it will push automatically.'
+    : '';
+  if (promoted) {
+    alert('✓ Promoted. Current Week is now "' + (HR.weekLabel || '(unlabelled)') + '".' + syncMsg);
+  } else if (HR.next && HR.next.length) {
+    alert(msg + '\n\nNext Week left as-is.' + syncMsg);
   } else {
-    alert(msg + '\n\nStart next week with Paste from Excel, or prep it in advance via the Next Week tab.');
+    alert(msg + '\n\nStart next week with Paste from Excel, or prep it in advance via the Next Week tab.' + syncMsg);
   }
   const el = document.getElementById('hr-wk'); if (el) el.value = '';
   render_hours(document.getElementById('stage'), null);

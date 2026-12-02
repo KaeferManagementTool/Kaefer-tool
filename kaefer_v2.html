@@ -1934,13 +1934,13 @@ function render_offsite(stage, tabCfg) {
         <span class="sub">Who's off-site, when, why</span>
       </div>
       <div class="att-ctrls">
-        <div class="field" style="min-width:200px"><label>Person · ${people.length ? people.length + ' loaded' : (ATT2.loading ? 'loading…' : 'not loaded')}</label>
-          <input type="text" id="off-person-search" list="off-person-list" placeholder="Type to search, or pick..." autocomplete="off" style="min-width:180px">
+        <div class="field" style="min-width:260px;flex:1 1 300px"><label>People · ${people.length ? people.length + ' loaded' : (ATT2.loading ? 'loading…' : 'not loaded')} <span style="font-weight:400;color:var(--mute);font-size:10px">· press Enter or comma to add each</span></label>
+          <div id="off-chips" style="display:flex;flex-wrap:wrap;gap:4px;padding:3px 3px 0;min-height:4px"></div>
+          <input type="text" id="off-person-search" list="off-person-list" placeholder="Type a name and press Enter — add as many as you need..." autocomplete="off" style="min-width:220px">
           <datalist id="off-person-list">
             ${people.map(p=>`<option value="${escHtml(p.name)}">`).join('')}
           </datalist>
         </div>
-        <div class="field" style="display:none" id="off-other-wrap"><label>Name (if not on roster)</label><input type="text" id="off-other-name"></div>
         <div class="field"><label>Date</label><input type="date" id="off-date" value="${today}"></div>
         <div class="field"><label>Out</label><input type="text" id="off-out" placeholder="e.g. 08:00 or Multiple" style="width:110px"></div>
         <div class="field"><label>In</label><input type="text" id="off-in" placeholder="e.g. 14:00 or Multiple" style="width:110px"></div>
@@ -1975,6 +1975,28 @@ function render_offsite(stage, tabCfg) {
   document.getElementById('off-from').onchange = offRender;
   document.getElementById('off-to').onchange = offRender;
   offRender();
+  // v131: multi-person chip wiring. Enter/comma adds a chip; Backspace on empty input removes the last.
+  OFF.pending = OFF.pending || [];
+  offRenderChips();
+  const inp = document.getElementById('off-person-search');
+  if (inp) {
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ',') {
+        e.preventDefault();
+        const v = inp.value.trim().replace(/,+$/, '');
+        if (v) { offAddChip(v); inp.value = ''; }
+      } else if (e.key === 'Backspace' && !inp.value && OFF.pending.length) {
+        OFF.pending.pop();
+        offRenderChips();
+      }
+    });
+    // If the user picks from the datalist dropdown and tabs/clicks away instead of pressing Enter,
+    // still fold it into the chip list so nothing is silently lost.
+    inp.addEventListener('blur', () => {
+      const v = inp.value.trim();
+      if (v) { offAddChip(v); inp.value = ''; }
+    });
+  }
 }
 
 function offRender() {
@@ -2013,34 +2035,72 @@ function offRender() {
   }).join('');
 }
 
-function offAdd() {
-  const typed = (document.getElementById('off-person-search').value || '').trim();
-  if (!typed) { alert('Enter or pick a person.'); return; }
-  // Resolve to a roster person by exact name (case-insensitive), else treat as off-roster
-  let name = typed, personId = '';
-  const match = (ATT2.persons || []).find(p => (p.name||'').toLowerCase() === typed.toLowerCase());
+// v131: chip helpers for multi-person offsite entry. One chip per person; one Log click
+// creates one entry per chip with shared date/out/in/reason/WO/rep.
+function offAddChip(typed) {
+  OFF.pending = OFF.pending || [];
+  const clean = typed.trim();
+  if (!clean) return;
+  // Resolve against roster (case-insensitive exact match) so IDs flow through to the entry
+  let name = clean, personId = '';
+  const match = (ATT2 && ATT2.persons || []).find(p => (p.name||'').toLowerCase() === clean.toLowerCase());
   if (match) { name = match.name; personId = match.id; }
+  // Dedupe inside this batch (same person shouldn't be logged twice for the same batch)
+  if (OFF.pending.some(c => c.name.toLowerCase() === name.toLowerCase())) return;
+  OFF.pending.push({ name, personId });
+  offRenderChips();
+}
+function offRemoveChip(idx) {
+  if (!OFF.pending) return;
+  OFF.pending.splice(idx, 1);
+  offRenderChips();
+}
+function offRenderChips() {
+  const wrap = document.getElementById('off-chips');
+  if (!wrap) return;
+  const list = OFF.pending || [];
+  wrap.innerHTML = list.map((c, i) => {
+    const onRoster = !!c.personId;
+    return `<span style="display:inline-flex;align-items:center;gap:4px;background:${onRoster?'#e0f2f1':'#ffe0b2'};color:${onRoster?'#004d40':'#5d4037'};border:1px solid ${onRoster?'#4db6ac':'#ffb74d'};border-radius:12px;padding:2px 2px 2px 8px;font-size:11px;font-weight:700">
+      ${escHtml(c.name)}${onRoster ? '' : ' <span style="font-weight:400;opacity:.7">(off-roster)</span>'}
+      <button onclick="offRemoveChip(${i})" title="Remove" style="background:${onRoster?'#4db6ac':'#ffb74d'};color:#fff;border:0;border-radius:50%;width:15px;height:15px;line-height:15px;font-size:11px;cursor:pointer;padding:0">×</button>
+    </span>`;
+  }).join('');
+}
+
+function offAdd() {
+  // Fold in whatever's still in the input box so nothing is lost if the user forgot to press Enter
+  const inp = document.getElementById('off-person-search');
+  if (inp && inp.value.trim()) { offAddChip(inp.value); inp.value = ''; }
+
+  OFF.pending = OFF.pending || [];
+  if (!OFF.pending.length) { alert('Add at least one person (type name, press Enter).'); return; }
+
   const reason = document.getElementById('off-reason').value.trim();
   if (!reason) { alert('Enter a reason.'); return; }
-  const rep = document.getElementById('off-rep').value.trim();
-  OFF.items.unshift({
-    id: Date.now(),
-    person_id: personId,
-    name,
-    date: document.getElementById('off-date').value,
-    out:  document.getElementById('off-out').value.trim() || 'Multiple',
-    in:   document.getElementById('off-in').value.trim()  || 'Multiple',
-    reason,
-    wo:   document.getElementById('off-wo').value.trim(),
-    rep
-  });
-  // Remember the rep for next time — leave the field populated
+  const rep  = document.getElementById('off-rep').value.trim();
+  const date = document.getElementById('off-date').value;
+  const outV = document.getElementById('off-out').value.trim() || 'Multiple';
+  const inV  = document.getElementById('off-in').value.trim()  || 'Multiple';
+  const wo   = document.getElementById('off-wo').value.trim();
+
+  // One entry per chip, ordered as entered (unshift so newest batch stays at top of the list)
+  const batch = OFF.pending.map((c, i) => ({
+    id: Date.now() + i,
+    person_id: c.personId,
+    name: c.name,
+    date, out: outV, in: inV, reason, wo, rep
+  }));
+  // Insert in reverse so the list reads top-down in the same order the user added them
+  for (let i = batch.length - 1; i >= 0; i--) OFF.items.unshift(batch[i]);
+
   if (rep) offSetDefaultRep(rep);
   offSave();
-  // reset (keep rep + date — they're commonly reused back-to-back)
+  OFF.pending = [];
+  offRenderChips();
+  // Reset per-entry fields but keep rep + date (they're almost always reused back-to-back)
   ['off-person-search','off-reason','off-wo','off-out','off-in'].forEach(id => { const el = document.getElementById(id); if (el) el.value=''; });
-  const otherWrap = document.getElementById('off-other-wrap'); if (otherWrap) otherWrap.style.display = 'none';
-  document.getElementById('off-person-search').focus();
+  if (inp) inp.focus();
   offRender();
 }
 function offDelete(id) {

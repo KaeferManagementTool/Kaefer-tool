@@ -9385,9 +9385,9 @@ function scfRenderDetail() {
             ${scaffold.dismantledAt?'<tr><td style="padding:3px 0;color:var(--mute)">Dismantled</td><td style="font-size:11px;color:#c62828">'+scfFmtDateTime(scaffold.dismantledAt)+'</td></tr>':''}
           </tbody></table>
           <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:flex;gap:22px;font-size:13px;flex-wrap:wrap">
-            <div><b style="color:var(--t-scaffold);font-size:20px">${totalItems}</b> <span style="color:var(--mute);font-size:11px">items</span></div>
-            <div><b style="color:var(--t-scaffold);font-size:20px">${totalKg.toFixed(1)}</b> <span style="color:var(--mute);font-size:11px">kg</span></div>
-            <div><b style="color:var(--t-scaffold);font-size:20px">${(totalKg/1000).toFixed(2)}</b> <span style="color:var(--mute);font-size:11px">tonnes</span></div>
+            <div><b id="scf-total-items" style="color:var(--t-scaffold);font-size:20px">${totalItems}</b> <span style="color:var(--mute);font-size:11px">items</span></div>
+            <div><b id="scf-total-kg" style="color:var(--t-scaffold);font-size:20px">${totalKg.toFixed(1)}</b> <span style="color:var(--mute);font-size:11px">kg</span></div>
+            <div><b id="scf-total-tonnes" style="color:var(--t-scaffold);font-size:20px">${(totalKg/1000).toFixed(2)}</b> <span style="color:var(--mute);font-size:11px">tonnes</span></div>
           </div>
         </div>
 
@@ -9422,7 +9422,7 @@ function scfComponentsHtml(byCat) {
         const q = SCF.editQty[it.id] || 0;
         html += `<tr style="border-bottom:1px solid var(--line)">
           <td style="padding:5px 10px">${escHtml(it.desc)}<br><span style="font-size:10px;color:var(--mute)">${it.kg.toFixed(2)} kg each</span></td>
-          <td style="padding:5px 10px;text-align:right;width:110px"><input type="number" min="0" value="${q}" onchange="SCF.editQty['${it.id}']=parseInt(this.value||0);scfRenderDetail()" style="width:80px;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px;text-align:right"></td>
+          <td style="padding:5px 10px;text-align:right;width:110px"><input type="number" min="0" value="${q}" oninput="SCF.editQty['${it.id}']=parseInt(this.value||0,10);scfUpdateEditTotals()" style="width:80px;padding:4px 7px;border:1px solid var(--line);border-radius:3px;font-size:12px;text-align:right"></td>
         </tr>`;
       });
       html += '</tbody></table>';
@@ -9508,6 +9508,27 @@ function scfConfirmDelete() {
   const scaff = SCF.openDetail.scaffold;
   if (!confirm('Permanently delete '+scaff.tag+'? This cannot be undone.')) return;
   scfSendAction('delete', {});
+}
+
+// v131: surgical update of the three totals in the detail modal — called on every keystroke
+// in a quantity input. Previously we re-rendered the whole modal, which blew away the DOM
+// and caused the scroll jump + double-click bug when moving from Standards down to Ledgers.
+function scfUpdateEditTotals() {
+  if (!SCF.openDetail || !SCF.editMode) return;
+  let totalItems = 0, totalKg = 0;
+  Object.keys(SCF.editQty || {}).forEach(cid => {
+    const n = Number(SCF.editQty[cid]) || 0;
+    if (n <= 0) return;
+    totalItems += n;
+    const comp = (typeof SCF_LOOKUP !== 'undefined') ? SCF_LOOKUP[cid] : null;
+    if (comp) totalKg += n * (comp.kg || 0);
+  });
+  const i = document.getElementById('scf-total-items');
+  const k = document.getElementById('scf-total-kg');
+  const t = document.getElementById('scf-total-tonnes');
+  if (i) i.textContent = totalItems;
+  if (k) k.textContent = totalKg.toFixed(1);
+  if (t) t.textContent = (totalKg/1000).toFixed(2);
 }
 
 function scfSaveEdit() {

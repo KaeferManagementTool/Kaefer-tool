@@ -9781,7 +9781,13 @@ function tsSetTemplate(b64) { localStorage.setItem(TS_LS.TEMPLATE, b64); }
 function tsClearTemplate() { localStorage.removeItem(TS_LS.TEMPLATE); }
 function tsGetArchive() { try { return JSON.parse(localStorage.getItem(TS_LS.ARCHIVE) || '[]'); } catch(e) { return []; } }
 function tsSetArchive(a) { localStorage.setItem(TS_LS.ARCHIVE, JSON.stringify(a)); }
-function tsSaveCurrent() { localStorage.setItem(TS_LS.CURRENT, JSON.stringify({ weekStart: TS.weekStart, jobs: TS.jobs })); if (typeof tsSyncSchedulePush === 'function') tsSyncSchedulePush(); }
+function tsSaveCurrent() {
+  // While editing an archived week, don't persist that sandbox state as the "current" row or push it
+  // to the cloud — otherwise Boz's device would see the old archived week replace this week's data.
+  if (TS.archiveEdit) return;
+  localStorage.setItem(TS_LS.CURRENT, JSON.stringify({ weekStart: TS.weekStart, jobs: TS.jobs }));
+  if (typeof tsSyncSchedulePush === 'function') tsSyncSchedulePush();
+}
 function tsLoadCurrent() {
   try {
     const d = JSON.parse(localStorage.getItem(TS_LS.CURRENT) || '{}');
@@ -9915,12 +9921,22 @@ function tsRenderMain(stage) {
     <div class="card" style="overflow:visible">
       <div class="card-h">
         <span class="accent" style="--accent:#1565c0"></span>
-        <h2>Time Sheet</h2><span id="ts-sync-indicator" style="font-size:11px;margin-left:10px"></span>
+        <h2>Time Sheet${TS.archiveEdit ? ' <span style="background:#ff9800;color:#fff;font-size:11px;font-weight:800;padding:3px 10px;border-radius:4px;letter-spacing:.4px;margin-left:8px;vertical-align:middle">EDITING ARCHIVED WEEK</span>' : ''}</h2><span id="ts-sync-indicator" style="font-size:11px;margin-left:10px"></span>
         <span class="sub">Rio Tinto — fills day sheets from your Hours Register</span>
         <div style="flex:1"></div>
         <button class="btn-ghost" onclick="tsShowArchive()">📦 Archive (${archive.length})</button>
         <button class="btn-ghost" onclick="tsReplaceTemplate()" title="Upload a new blank template">⟳ Replace template</button>
       </div>
+      ${TS.archiveEdit ? `
+        <div style="background:#fff3e0;border-bottom:1px solid #ffb74d;padding:12px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <div style="flex:1;min-width:200px;font-size:13px;color:#5d4037">
+            <b>You're editing an archived week (${tsFmtDisplay(TS.archiveEdit.weekStart)}).</b>
+            Your current week's data is safely stashed and will come back when you save or cancel.
+            Sync to the cloud is paused while you're in here.
+          </div>
+          <button class="btn" style="background:#2e7d32" onclick="tsSaveAndDownloadArchiveEdit()">💾 Save back &amp; Download</button>
+          <button class="btn-ghost" style="color:var(--err);border-color:var(--err)" onclick="tsCancelArchiveEdit()">✕ Cancel (back to current)</button>
+        </div>` : ''}
 
       <div class="att-ctrls">
         <div class="field"><label>Week starting (Monday)</label>
@@ -10513,8 +10529,9 @@ function tsShowArchive() {
                 <td style="padding:8px">${a.jobCount || 0}</td>
                 <td style="padding:8px">${a.personCount || 0}</td>
                 <td style="padding:8px;text-align:right">
+                  <button class="btn" style="background:#1565c0" onclick="tsEditArchive(${i})" title="Open this archived week for editing — the current week stays safe">✎ Edit</button>
                   <button class="btn-ghost" onclick="tsDownloadArchive(${i})">⬇ Download</button>
-                  <button class="btn-ghost" style="color:#1565c0;border-color:#1565c0" onclick="tsUnarchive(${i})" title="Bring this week back as the current time sheet">↩ Unarchive</button>
+                  <button class="btn-ghost" style="color:#1565c0;border-color:#1565c0" onclick="tsUnarchive(${i})" title="Bring this week back as the current time sheet (overwrites current)">↩ Unarchive</button>
                   <button class="btn-ghost" style="color:var(--err);border-color:var(--err)" onclick="tsDeleteArchive(${i})">× Delete</button>
                 </td>
               </tr>`).join('')}
@@ -10554,6 +10571,78 @@ function tsUnarchive(i) {
   tsSaveCurrent();
   archive.splice(i, 1);
   tsSetArchive(archive);
+  tsRenderMain(document.getElementById('stage'));
+}
+
+// v131: Edit an archived week WITHOUT touching the current week.
+// Flow:
+//   1. Stash the current TS.jobs and weekStart into TS.archiveEdit.backup
+//   2. Load the archived entry's jobs/weekStart into TS so the normal grid renders it
+//   3. Set TS.archiveEdit so tsRenderMain shows the yellow banner + Save/Cancel buttons
+//   4. Save = rebuild the archive entry (new xlsm + refreshed jobs), restore current, offer download
+//   5. Cancel = discard sandbox changes, restore current
+function tsEditArchive(i) {
+  const archive = tsGetArchive();
+  const a = archive[i];
+  if (!a) return;
+  if (!a.jobs || !Object.keys(a.jobs).length) {
+    alert('This archived week has no editable job data (saved in an older version). You can download the stored xlsm but not edit it here.');
+    return;
+  }
+  if (TS.archiveEdit) {
+    if (!confirm('You\'re already editing an archived week. Discard those changes and switch?')) return;
+  }
+  TS.archiveEdit = {
+    index: i,
+    weekStart: a.weekStart,
+    backup: {
+      jobs: TS.jobs ? JSON.parse(JSON.stringify(TS.jobs)) : {},
+      weekStart: TS.weekStart
+    }
+  };
+  TS.jobs = JSON.parse(JSON.stringify(a.jobs));
+  TS.weekStart = a.weekStart;
+  tsRenderMain(document.getElementById('stage'));
+}
+
+async function tsSaveAndDownloadArchiveEdit() {
+  if (!TS.archiveEdit) return;
+  const edit = TS.archiveEdit;
+  const archive = tsGetArchive();
+  // Find the entry again by index (safer: by weekStart in case the array shifted)
+  let target = archive[edit.index];
+  if (!target || target.weekStart !== edit.weekStart) {
+    target = archive.find(x => x.weekStart === edit.weekStart);
+  }
+  if (!target) { alert('Archive entry gone — can\'t save back.'); return; }
+  try {
+    const filledB64 = await tsBuildFilledBase64();
+    if (!filledB64) return;
+    // Refresh the archive entry's content, keep the original savedAt + add an editedAt note
+    target.filledBase64 = filledB64;
+    target.jobs         = JSON.parse(JSON.stringify(TS.jobs));
+    target.jobCount     = Object.keys(TS.jobs).length;
+    target.personCount  = Object.values(TS.jobs).reduce((n,j) => n + ((j.assignments||[]).length), 0);
+    target.editedAt     = new Date().toLocaleString('en-AU');
+    tsSetArchive(archive);
+    tsDownloadFromBase64(filledB64, 'Time_sheet_' + target.weekStart + '.xlsm');
+    tsExitArchiveEdit();
+    alert('✓ Saved back to archive and downloaded. Your current week is untouched.');
+  } catch (e) {
+    alert('Save failed: ' + e.message);
+  }
+}
+function tsCancelArchiveEdit() {
+  if (!TS.archiveEdit) return;
+  if (!confirm('Discard your edits to the archived week?')) return;
+  tsExitArchiveEdit();
+}
+function tsExitArchiveEdit() {
+  if (!TS.archiveEdit) return;
+  // Restore current-week state from backup
+  TS.jobs      = TS.archiveEdit.backup.jobs || {};
+  TS.weekStart = TS.archiveEdit.backup.weekStart;
+  TS.archiveEdit = null;
   tsRenderMain(document.getElementById('stage'));
 }
 

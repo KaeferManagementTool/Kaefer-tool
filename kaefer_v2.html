@@ -3976,8 +3976,9 @@ function miscBuildPayload() {
     ppeMultipliers: miscReadLocalJson('kaefer_v2_emp_ppe_multipliers', {}),
     hrColours:      miscReadLocalJson('kaefer_v2_hr_colours', null),
     attOrder:       miscReadLocalJson('kaefer_v2_att_order', {}),
-    subEdits:       miscReadLocalJson('kaefer_v2_sub_edits', {}),
-    inspregSnap:    miscReadLocalJson('kaefer_v2_inspreg_snapshot', null)
+    subEdits:       miscReadLocalJson('kaefer_v2_sub_edits', {})
+    // inspregSnap deliberately NOT included — too large (5000 rows × many fields > 50k char
+    // per-cell limit on Google Sheets). Each supervisor uploads the .xlsm themselves.
   };
 }
 function miscSyncSchedulePush() {
@@ -4019,14 +4020,8 @@ async function miscSyncPull() {
     if (d.hrColours)                localStorage.setItem('kaefer_v2_hr_colours', JSON.stringify(d.hrColours));
     if (d.attOrder)                 localStorage.setItem('kaefer_v2_att_order', JSON.stringify(d.attOrder));
     if (d.subEdits)                 localStorage.setItem('kaefer_v2_sub_edits', JSON.stringify(d.subEdits));
-    if (d.inspregSnap !== undefined) {
-      if (d.inspregSnap) localStorage.setItem('kaefer_v2_inspreg_snapshot', JSON.stringify(d.inspregSnap));
-      else               localStorage.removeItem('kaefer_v2_inspreg_snapshot');
-      if (typeof INSPREG !== 'undefined') {
-        INSPREG.snapshot = d.inspregSnap;
-        if (ACTIVE === 'inspreg' && typeof inspregRender === 'function') inspregRender();
-      }
-    }
+    // v131: do NOT touch kaefer_v2_inspreg_snapshot from the sync pull. The snapshot can
+    // be ~1.5 MB and the server-stored copy is likely truncated. Keep it local-only.
     MISC_SYNC.lastRemoteTs = remoteTs;
     MISC_SYNC.lastSyncAt = Date.now();
     MISC_SYNC.status = 'synced';
@@ -9892,7 +9887,12 @@ function inspregLoad() {
 }
 function inspregSave() {
   try { localStorage.setItem(INSPREG_LS, JSON.stringify(INSPREG.snapshot || null)); } catch(e) {}
-  if (typeof miscSyncSchedulePush === 'function') miscSyncSchedulePush();
+  // v131: do NOT push through misc_sync. The master register has ~5000 rows which serialises
+  // to ~1.5 MB of JSON — well over Google Sheets' 50k-char per-cell limit. A push gets
+  // silently truncated server-side and then the next 30s poll pulls the stale value back
+  // down, wiping the local upload. Keep this snapshot local-only; each supervisor uploads
+  // their own copy of the .xlsm. We still include it in miscBuildPayload for backward
+  // compat if it's small, but skip pushing from here.
 }
 function inspregFmtDate(v) {
   if (v == null || v === '') return '';
@@ -10032,7 +10032,25 @@ function inspregStatusColor(status) {
   return { bg:'#f5f5f5', fg:'#333' };
 }
 
-function render_inspreg(stage, tabCfg) { inspregLoad(); inspregRender(); }
+function render_inspreg(stage, tabCfg) {
+  inspregLoad();
+  // Kick off the gear-list register fetch so the Report view can resolve tonnage by tag.
+  // scfLoad populates SCF.active / SCF.dismantled / SCF.pending; without this, inspregResolveWeight
+  // only has the master register's Weight KG column to fall back on.
+  if (typeof SCF !== 'undefined' && !SCF.loaded && !SCF.loading && typeof scfLoad === 'function') {
+    scfLoad();
+    // Re-render the report once gear list data arrives (scfLoad resolves in its own time)
+    const kick = setInterval(() => {
+      if (SCF.loaded) {
+        clearInterval(kick);
+        if (ACTIVE === 'inspreg' && INSPREG.view === 'report') inspregRender();
+      }
+    }, 800);
+    // Stop polling after 20 seconds no matter what
+    setTimeout(() => clearInterval(kick), 20000);
+  }
+  inspregRender();
+}
 
 function inspregRender() {
   const stage = document.getElementById('stage');
@@ -10229,8 +10247,27 @@ function inspregReportHtml() {
         <button class="btn-ghost" onclick="inspregResetReportRange('last12');inspregRender()">Last 12 months</button>
       </div>
       <div style="flex:1"></div>
-      <div style="font-size:12px;color:var(--mute)">
-        Tonnage pulled from Gear List register where tags match · otherwise from the master register's Weight KG column
+      <div style="font-size:12px;color:var(--mute);text-align:right">
+        ${(() => {
+          // Count how many register rows resolved against the gear list vs. fell back to the
+          // register's own Weight KG. Helps Steve see when the match rate is low.
+          let gearHits = 0, fallbackHits = 0, zero = 0;
+          const tagSet = new Set();
+          if (typeof SCF !== 'undefined') {
+            [SCF.active, SCF.dismantled, SCF.pending].forEach(pool => {
+              if (!Array.isArray(pool)) return;
+              pool.forEach(s => { const t=(s.tag||'').toString().trim(); if(t) tagSet.add(t); });
+            });
+          }
+          rows.forEach(r => {
+            const tag = (r.tag||'').toString().trim();
+            if (tag && tagSet.has(tag)) gearHits++;
+            else if ((parseFloat(r.weightKg)||0) > 0) fallbackHits++;
+            else zero++;
+          });
+          const loaded = (typeof SCF !== 'undefined' && SCF.loaded);
+          return `Tonnage source · Gear List register: <b>${gearHits}</b> · Master Weight KG fallback: <b>${fallbackHits}</b> · No weight: <b>${zero}</b>${loaded ? '' : ' <span style="color:#ef6c00">(gear list still loading…)</span>'}`;
+        })()}
       </div>
     </div>
 

@@ -9845,23 +9845,42 @@ const INSPREG = {
   sort: { col: 'nextInsp', dir: 'asc' }
 };
 const INSPREG_LS = 'kaefer_v2_inspreg_snapshot';
-const INSPREG_AREA_SHEETS = ['Boilers','Calciner','Clarification','Cooling Towers','Digestion','Hydrate','Material Handling','Misc','RMA'];
+// Primary source: the master tab of Steve's register. Headers live on row 8 (rows 1-7 are
+// summary/counter stuff). The master already has a "Grouping" column that tags each row
+// with its area, so we don't have to piece it together from area tabs.
+const INSPREG_MASTER_SHEET = 'KIS - SCA REGISTER (MASTER)';
+const INSPREG_HEADER_ROW_1BASED = 8;
+// Fallback: older register versions might only have area tabs. If MASTER isn't present we
+// use these and stamp each row with the sheet name as area.
+const INSPREG_FALLBACK_AREA_SHEETS = ['Boilers','Calciner','Clarification','Cooling Towers','Digestion','Hydrate','Material Handling','Misc','RMA'];
 const INSPREG_COL_MAP = {
-  tag:         /^tag\s*no/i,
-  wo:          /^work\s*order/i,
-  equipment:   /^equipment\s*number/i,
-  description: /^description/i,
-  pictures:    /^pictures?/i,
-  gearList:    /^gear\s*list/i,
-  responsible: /^responsible/i,
-  dateBuilt:   /^date\s*complete/i,
-  lastInsp:    /^last\s*inspection/i,
-  nextInsp:    /^next\s*inspection/i,
-  status:      /^scaffold\s*status/i,
-  comment:     /^status\s*comment/i,
-  dateDis:     /^date\s*dismantled/i,
-  type:        /^scaffold\s*type/i,
-  material:    /^material\s*type/i
+  tag:           /^tag\s*no/i,
+  wo:            /^work\s*order/i,
+  dismantleOp:   /^nonconfirm\s*dismantle/i,
+  equipment:     /^equipment\s*number/i,
+  description:   /^description/i,
+  pictures:      /^pictures?/i,
+  gearList:      /^gear\s*list/i,
+  responsible:   /^responsible/i,
+  dateBuilt:     /^date\s*complete/i,
+  lastInsp:      /^last\s*inspection/i,
+  nextInsp:      /^next\s*inspect/i,
+  cycStat:       /^cyc\s*stat/i,
+  status:        /^scaffold\s*status/i,
+  failIssueDate: /^fail\s*status\s*issue/i,
+  comment:       /^status\s*comment/i,
+  dateDis:       /^date\s*dismantled/i,
+  type:          /^scaffold\s*type/i,
+  material:      /^material\s*type/i,
+  duty:          /^duty/i,
+  weightKg:      /^weight(\s*kg)?/i,
+  buildLocation: /^build\s*location/i,
+  ageDays:       /^age\s*of\s*scaffold/i,
+  dismantleHrs:  /^dismantle.*hours/i,
+  area:          /^grouping/i,                // ← Area comes from the Grouping column
+  buildMonth:    /^build\s*month/i,
+  dismMonth:     /^dismantle\s*month/i,
+  taggedMonth:   /^tagged\s*month/i
 };
 
 function inspregLoad() {
@@ -9908,38 +9927,78 @@ async function inspregHandleUpload(fileInput) {
     const availableSheets = wb.SheetNames;
     const rows = [];
     const imported = [];
-    INSPREG_AREA_SHEETS.forEach(sheetName => {
-      const match = availableSheets.find(n => n.toLowerCase() === sheetName.toLowerCase());
-      if (!match) return;
-      const ws = wb.Sheets[match];
-      const aoa = XLSX.utils.sheet_to_json(ws, { header:1, defval:'', raw:false, blankrows:false });
-      if (!aoa || aoa.length < 2) return;
-      const headers = aoa[0].map(h => String(h||'').trim());
-      const colIdx = {};
+    const DATE_FIELDS = new Set(['dateBuilt','lastInsp','nextInsp','dateDis','failIssueDate']);
+
+    // Pulls a header-row -> column-index map keyed by our INSPREG_COL_MAP labels.
+    const indexHeaders = (headers) => {
+      const idx = {};
       Object.keys(INSPREG_COL_MAP).forEach(k => {
         const re = INSPREG_COL_MAP[k];
-        const i = headers.findIndex(h => re.test(h.replace(/\s+/g,' ')));
-        if (i >= 0) colIdx[k] = i;
+        const i = headers.findIndex(h => re.test(String(h||'').replace(/\s+/g,' ').trim()));
+        if (i >= 0) idx[k] = i;
       });
-      let added = 0;
-      for (let r = 1; r < aoa.length; r++) {
-        const row = aoa[r];
-        const tag = colIdx.tag != null ? String(row[colIdx.tag] || '').trim() : '';
-        if (!tag) continue;
-        const entry = { area: sheetName };
-        Object.keys(colIdx).forEach(k => {
-          let v = row[colIdx[k]];
-          if (k === 'dateBuilt' || k === 'lastInsp' || k === 'nextInsp' || k === 'dateDis') v = inspregFmtDate(v);
-          else v = (v == null) ? '' : String(v).trim();
-          entry[k] = v;
-        });
-        rows.push(entry);
-        added++;
+      return idx;
+    };
+    // Builds an entry object for a data row using the index map.
+    const buildEntry = (row, colIdx, areaDefault) => {
+      const entry = { area: areaDefault || '' };
+      Object.keys(colIdx).forEach(k => {
+        let v = row[colIdx[k]];
+        if (DATE_FIELDS.has(k)) v = inspregFmtDate(v);
+        else v = (v == null) ? '' : String(v).trim();
+        entry[k] = v;
+      });
+      if (!entry.area && colIdx.area != null) entry.area = String(row[colIdx.area]||'').trim();
+      return entry;
+    };
+
+    // --- Primary path: the MASTER tab (headers on row 8, data from row 9). ---
+    const masterMatch = availableSheets.find(n => n.toLowerCase() === INSPREG_MASTER_SHEET.toLowerCase());
+    if (masterMatch) {
+      const ws = wb.Sheets[masterMatch];
+      const aoa = XLSX.utils.sheet_to_json(ws, { header:1, defval:'', raw:false, blankrows:false });
+      if (aoa && aoa.length >= INSPREG_HEADER_ROW_1BASED) {
+        const headers = (aoa[INSPREG_HEADER_ROW_1BASED - 1] || []).map(h => String(h||'').trim());
+        const colIdx = indexHeaders(headers);
+        if (colIdx.tag == null) throw new Error('Master tab found but no "Tag No" column on row ' + INSPREG_HEADER_ROW_1BASED + '. Has the layout changed?');
+        let added = 0;
+        for (let r = INSPREG_HEADER_ROW_1BASED; r < aoa.length; r++) {
+          const row = aoa[r];
+          const tag = String(row[colIdx.tag] || '').trim();
+          if (!tag) continue;
+          const entry = buildEntry(row, colIdx, '');
+          if (!entry.area) entry.area = 'OTHER';
+          rows.push(entry);
+          added++;
+        }
+        imported.push({ sheet: masterMatch, count: added });
       }
-      imported.push({ sheet: sheetName, count: added });
-    });
+    }
+
+    // --- Fallback: older registers with only per-area tabs. ---
     if (!rows.length) {
-      alert('No scaffold rows found. Checked these sheets (case-insensitive):\n\n' + INSPREG_AREA_SHEETS.join(', ') + '\n\nThe file contained: ' + availableSheets.join(', '));
+      INSPREG_FALLBACK_AREA_SHEETS.forEach(sheetName => {
+        const match = availableSheets.find(n => n.toLowerCase() === sheetName.toLowerCase());
+        if (!match) return;
+        const ws = wb.Sheets[match];
+        const aoa = XLSX.utils.sheet_to_json(ws, { header:1, defval:'', raw:false, blankrows:false });
+        if (!aoa || aoa.length < 2) return;
+        const headers = aoa[0].map(h => String(h||'').trim());
+        const colIdx = indexHeaders(headers);
+        let added = 0;
+        for (let r = 1; r < aoa.length; r++) {
+          const row = aoa[r];
+          const tag = colIdx.tag != null ? String(row[colIdx.tag] || '').trim() : '';
+          if (!tag) continue;
+          rows.push(buildEntry(row, colIdx, sheetName));
+          added++;
+        }
+        imported.push({ sheet: sheetName, count: added });
+      });
+    }
+
+    if (!rows.length) {
+      alert('No scaffold rows found. Looked for the "' + INSPREG_MASTER_SHEET + '" tab (headers on row ' + INSPREG_HEADER_ROW_1BASED + ') and the area tabs as a fallback.\n\nThe file contained these sheets:\n' + availableSheets.join(', '));
       return;
     }
     const who = (typeof localStorage !== 'undefined' ? localStorage.getItem('kaefer_supervisor') : '') || 'Unknown';
@@ -10141,8 +10200,8 @@ function inspregClear() {
 }
 function inspregExportCsv() {
   if (!INSPREG.snapshot) return;
-  const cols    = ['area','tag','wo','equipment','description','responsible','dateBuilt','lastInsp','nextInsp','status','comment','dateDis','type','material','pictures','gearList'];
-  const headers = ['Area','Tag No','Work Order','Equipment','Description','Responsible','Date Built','Last Inspection','Next Inspection','Status','Comment','Date Dismantled','Type','Material','Pictures','Gear List'];
+  const cols    = ['area','tag','wo','equipment','description','responsible','dateBuilt','lastInsp','nextInsp','status','failIssueDate','comment','dateDis','type','material','duty','weightKg','buildLocation','ageDays','pictures','gearList'];
+  const headers = ['Area','Tag No','Work Order','Equipment','Description','Responsible','Date Built','Last Inspection','Next Inspection','Status','Fail Issue Date','Comment','Date Dismantled','Type','Material','Duty','Weight KG','Build Location','Age (days)','Pictures','Gear List'];
   const esc = v => { const s = (v == null ? '' : String(v)); return /[",\n]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s; };
   const lines = [headers.map(esc).join(',')];
   INSPREG.snapshot.rows.forEach(r => lines.push(cols.map(c => esc(r[c]||'')).join(',')));

@@ -1005,6 +1005,8 @@ const TABS = [
     desc:'Recognition log with Smart Choices tags, Edit on each row, "In Portal" tick to track what\'s been pushed to KAEFER\'s portal.' },
   { id:'scaffold',    label:'Scaffold Register', accent:'var(--t-scaffold)',    phase:3, status:'in build',
     desc:'Scaffold inventory, erect / dismantle status, inspections due.' },
+  { id:'inspreg',     label:'Inspection Register', accent:'var(--t-scaffold)',  phase:3, status:'in build',
+    desc:'Monthly snapshot of the master Scaffold Inspection Register (.xlsm). Imported for reporting.' },
   { id:'ccv',         label:'CCV Wheel',         accent:'var(--t-ccv)',         phase:3, status:'in build',
     desc:'Critical control verification wheel. Keep the visualisation, standardise entry.' },
   { id:'reports',     label:'Reporting',         accent:'var(--t-reports)',     phase:4, status:'in build',
@@ -3974,7 +3976,8 @@ function miscBuildPayload() {
     ppeMultipliers: miscReadLocalJson('kaefer_v2_emp_ppe_multipliers', {}),
     hrColours:      miscReadLocalJson('kaefer_v2_hr_colours', null),
     attOrder:       miscReadLocalJson('kaefer_v2_att_order', {}),
-    subEdits:       miscReadLocalJson('kaefer_v2_sub_edits', {})
+    subEdits:       miscReadLocalJson('kaefer_v2_sub_edits', {}),
+    inspregSnap:    miscReadLocalJson('kaefer_v2_inspreg_snapshot', null)
   };
 }
 function miscSyncSchedulePush() {
@@ -4016,6 +4019,14 @@ async function miscSyncPull() {
     if (d.hrColours)                localStorage.setItem('kaefer_v2_hr_colours', JSON.stringify(d.hrColours));
     if (d.attOrder)                 localStorage.setItem('kaefer_v2_att_order', JSON.stringify(d.attOrder));
     if (d.subEdits)                 localStorage.setItem('kaefer_v2_sub_edits', JSON.stringify(d.subEdits));
+    if (d.inspregSnap !== undefined) {
+      if (d.inspregSnap) localStorage.setItem('kaefer_v2_inspreg_snapshot', JSON.stringify(d.inspregSnap));
+      else               localStorage.removeItem('kaefer_v2_inspreg_snapshot');
+      if (typeof INSPREG !== 'undefined') {
+        INSPREG.snapshot = d.inspregSnap;
+        if (ACTIVE === 'inspreg' && typeof inspregRender === 'function') inspregRender();
+      }
+    }
     MISC_SYNC.lastRemoteTs = remoteTs;
     MISC_SYNC.lastSyncAt = Date.now();
     MISC_SYNC.status = 'synced';
@@ -9821,6 +9832,328 @@ function tsFmtDisplay(dateStr) {
   return String(d.getDate()).padStart(2,'0') + '/' + String(d.getMonth()+1).padStart(2,'0') + '/' + d.getFullYear();
 }
 
+/* ============================================================
+   SCAFFOLD INSPECTION REGISTER (v131)
+   Monthly snapshot of Steve's master .xlsm (KIS - SCA REGISTER). Upload replaces the
+   previous snapshot wholesale. Parsed into a flat row list tagged by area. Shared with
+   Boz via misc_sync. Foundation for reports (overdue inspections, failed by area, etc.)
+   added in follow-up iterations.
+============================================================ */
+const INSPREG = {
+  snapshot: null,       // { uploadedAt, uploadedBy, rows: [...], sheets: [...] }
+  filter: { area:'', status:'', q:'', dueOnly:false },
+  sort: { col: 'nextInsp', dir: 'asc' }
+};
+const INSPREG_LS = 'kaefer_v2_inspreg_snapshot';
+const INSPREG_AREA_SHEETS = ['Boilers','Calciner','Clarification','Cooling Towers','Digestion','Hydrate','Material Handling','Misc','RMA'];
+const INSPREG_COL_MAP = {
+  tag:         /^tag\s*no/i,
+  wo:          /^work\s*order/i,
+  equipment:   /^equipment\s*number/i,
+  description: /^description/i,
+  pictures:    /^pictures?/i,
+  gearList:    /^gear\s*list/i,
+  responsible: /^responsible/i,
+  dateBuilt:   /^date\s*complete/i,
+  lastInsp:    /^last\s*inspection/i,
+  nextInsp:    /^next\s*inspection/i,
+  status:      /^scaffold\s*status/i,
+  comment:     /^status\s*comment/i,
+  dateDis:     /^date\s*dismantled/i,
+  type:        /^scaffold\s*type/i,
+  material:    /^material\s*type/i
+};
+
+function inspregLoad() {
+  try { const raw = localStorage.getItem(INSPREG_LS); if (raw) INSPREG.snapshot = JSON.parse(raw); }
+  catch(e) { INSPREG.snapshot = null; }
+}
+function inspregSave() {
+  try { localStorage.setItem(INSPREG_LS, JSON.stringify(INSPREG.snapshot || null)); } catch(e) {}
+  if (typeof miscSyncSchedulePush === 'function') miscSyncSchedulePush();
+}
+function inspregFmtDate(v) {
+  if (v == null || v === '') return '';
+  if (v instanceof Date && !isNaN(v)) {
+    return v.getFullYear() + '-' + String(v.getMonth()+1).padStart(2,'0') + '-' + String(v.getDate()).padStart(2,'0');
+  }
+  if (typeof v === 'number' && v > 25000 && v < 60000) {
+    const d = new Date(Date.UTC(1899, 11, 30) + v * 86400000);
+    return d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0') + '-' + String(d.getUTCDate()).padStart(2,'0');
+  }
+  const s = String(v).trim();
+  const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
+  const m2 = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  if (m2) { let y = m2[3]; if (y.length === 2) y = '20' + y; return `${y}-${m2[2].padStart(2,'0')}-${m2[1].padStart(2,'0')}`; }
+  return '';
+}
+function inspregFmtDisplay(iso) {
+  if (!iso) return '';
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : iso;
+}
+
+async function inspregHandleUpload(fileInput) {
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return;
+  if (!/\.(xlsx|xlsm)$/i.test(file.name)) { alert('Please upload a .xlsm or .xlsx file.'); return; }
+  if (typeof XLSX === 'undefined') {
+    try { await tsLoadSheetJs(); }
+    catch(e) { alert('Could not load the Excel parser (SheetJS): ' + e.message); return; }
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(new Uint8Array(buf), { type:'array', cellDates:true });
+    const availableSheets = wb.SheetNames;
+    const rows = [];
+    const imported = [];
+    INSPREG_AREA_SHEETS.forEach(sheetName => {
+      const match = availableSheets.find(n => n.toLowerCase() === sheetName.toLowerCase());
+      if (!match) return;
+      const ws = wb.Sheets[match];
+      const aoa = XLSX.utils.sheet_to_json(ws, { header:1, defval:'', raw:false, blankrows:false });
+      if (!aoa || aoa.length < 2) return;
+      const headers = aoa[0].map(h => String(h||'').trim());
+      const colIdx = {};
+      Object.keys(INSPREG_COL_MAP).forEach(k => {
+        const re = INSPREG_COL_MAP[k];
+        const i = headers.findIndex(h => re.test(h.replace(/\s+/g,' ')));
+        if (i >= 0) colIdx[k] = i;
+      });
+      let added = 0;
+      for (let r = 1; r < aoa.length; r++) {
+        const row = aoa[r];
+        const tag = colIdx.tag != null ? String(row[colIdx.tag] || '').trim() : '';
+        if (!tag) continue;
+        const entry = { area: sheetName };
+        Object.keys(colIdx).forEach(k => {
+          let v = row[colIdx[k]];
+          if (k === 'dateBuilt' || k === 'lastInsp' || k === 'nextInsp' || k === 'dateDis') v = inspregFmtDate(v);
+          else v = (v == null) ? '' : String(v).trim();
+          entry[k] = v;
+        });
+        rows.push(entry);
+        added++;
+      }
+      imported.push({ sheet: sheetName, count: added });
+    });
+    if (!rows.length) {
+      alert('No scaffold rows found. Checked these sheets (case-insensitive):\n\n' + INSPREG_AREA_SHEETS.join(', ') + '\n\nThe file contained: ' + availableSheets.join(', '));
+      return;
+    }
+    const who = (typeof localStorage !== 'undefined' ? localStorage.getItem('kaefer_supervisor') : '') || 'Unknown';
+    INSPREG.snapshot = {
+      uploadedAt: new Date().toISOString(),
+      uploadedBy: who,
+      fileName:   file.name,
+      rows,
+      sheets:     imported
+    };
+    inspregSave();
+    inspregRender();
+    const summary = imported.map(s => `  ${s.sheet}: ${s.count}`).join('\n');
+    alert('✓ Uploaded. ' + rows.length + ' scaffold(s) imported across ' + imported.length + ' area sheet(s).\n\n' + summary);
+  } catch(e) {
+    alert('Parse failed: ' + (e.message || e));
+    console.error('[inspreg] parse error', e);
+  } finally { fileInput.value = ''; }
+}
+
+function inspregStatusColor(status) {
+  const s = (status||'').toLowerCase();
+  if (s.includes('fail') && s.includes('amber')) return { bg:'#fff8e1', fg:'#ef6c00' };
+  if (s.includes('fail') && s.includes('red'))   return { bg:'#ffebee', fg:'#c62828' };
+  if (s.includes('fail'))                        return { bg:'#ffebee', fg:'#c62828' };
+  if (s.includes('dismant'))                     return { bg:'#eceff1', fg:'#455a64' };
+  if (s.includes('built') || s.includes('erected')) return { bg:'#e8f5e9', fg:'#2e7d32' };
+  return { bg:'#f5f5f5', fg:'#333' };
+}
+
+function render_inspreg(stage, tabCfg) { inspregLoad(); inspregRender(); }
+
+function inspregRender() {
+  const stage = document.getElementById('stage');
+  if (!stage) return;
+  const snap = INSPREG.snapshot;
+  stage.innerHTML = `
+    <div class="card">
+      <div class="card-h">
+        <span class="accent" style="--accent:var(--t-scaffold)"></span>
+        <h2>Inspection Register</h2>
+        <span class="sub">Monthly snapshot of the master scaffold inspection register</span>
+        <div style="flex:1"></div>
+        <label class="btn" style="background:#1565c0;cursor:pointer;margin-right:4px">
+          📤 ${snap ? 'Re-upload register' : 'Upload register'}
+          <input type="file" accept=".xlsm,.xlsx" style="display:none" onchange="inspregHandleUpload(this)">
+        </label>
+        ${snap ? `<button class="btn-ghost" onclick="inspregExportCsv()">⬇ CSV</button>
+                  <button class="btn-ghost btn-danger" onclick="inspregClear()">🗑 Clear</button>` : ''}
+      </div>
+      ${snap ? inspregMainHtml() : inspregEmptyHtml()}
+    </div>`;
+}
+
+function inspregEmptyHtml() {
+  return `<div style="padding:50px 30px;text-align:center;color:#555">
+    <div style="font-size:48px;margin-bottom:12px">📋</div>
+    <h3 style="margin:0 0 8px">No inspection register uploaded yet</h3>
+    <p style="margin:0 0 20px;color:var(--mute);max-width:560px;margin-left:auto;margin-right:auto">
+      Click <b>Upload register</b> above and pick your <code>KIS - SCA REGISTER (MASTER) V2.xlsm</code> file.
+      The tool will read the area sheets (Boilers, Calciner, Clarification, Cooling Towers, Digestion, Hydrate, Material Handling, Misc, RMA) and merge them into one filterable list.
+      Re-upload once a month to refresh — each upload fully replaces the previous snapshot.
+    </p>
+    <p style="margin:0;color:var(--mute);font-size:11px">
+      Photos aren't accessible from a browser — keep clicking those in Excel. This view is for data, search, filtering, and reports.
+    </p>
+  </div>`;
+}
+
+function inspregMainHtml() {
+  const snap = INSPREG.snapshot;
+  const uploaded = snap.uploadedAt ? new Date(snap.uploadedAt).toLocaleString('en-AU') : '—';
+  const areas    = Array.from(new Set(snap.rows.map(r => r.area).filter(Boolean))).sort();
+  const statuses = Array.from(new Set(snap.rows.map(r => r.status).filter(Boolean))).sort();
+  const today = new Date().toISOString().slice(0,10);
+  const f = INSPREG.filter;
+  let rows = snap.rows.filter(r => {
+    if (f.area   && r.area   !== f.area)   return false;
+    if (f.status && r.status !== f.status) return false;
+    if (f.dueOnly && !(r.nextInsp && r.nextInsp <= today && !(r.status||'').toLowerCase().includes('dismant'))) return false;
+    if (f.q) {
+      const hay = Object.values(r).join(' ').toLowerCase();
+      if (!hay.includes(f.q.toLowerCase())) return false;
+    }
+    return true;
+  });
+  const col = INSPREG.sort.col;
+  const dir = INSPREG.sort.dir === 'desc' ? -1 : 1;
+  rows.sort((a,b) => ((a[col]||'').toString()).localeCompare((b[col]||'').toString()) * dir);
+
+  const total    = snap.rows.length;
+  const nFail    = snap.rows.filter(r => (r.status||'').toLowerCase().includes('fail')).length;
+  const nBuilt   = snap.rows.filter(r => (r.status||'').toLowerCase().includes('built')).length;
+  const nDis     = snap.rows.filter(r => (r.status||'').toLowerCase().includes('dismant')).length;
+  const nOverdue = snap.rows.filter(r => r.nextInsp && r.nextInsp <= today && !(r.status||'').toLowerCase().includes('dismant')).length;
+
+  const chip = (label, n, color) => `<div style="flex:1 1 130px;background:#fff;border:1px solid var(--line);border-left:4px solid ${color};border-radius:var(--r-sm);padding:10px 14px">
+    <div style="font-size:10px;color:var(--mute);font-weight:800;letter-spacing:.5px;text-transform:uppercase">${label}</div>
+    <div style="font-size:22px;font-weight:800;color:${color}">${n}</div></div>`;
+
+  const sortArrow = (c) => INSPREG.sort.col === c ? (INSPREG.sort.dir === 'desc' ? '▼' : '▲') : '';
+  const th = (c, label, width) => `<th style="padding:7px 8px;cursor:pointer;background:#1a1a1a;color:#fff;font-size:11px;text-align:left;${width?('width:'+width+';'):''}white-space:nowrap" onclick="inspregSort('${c}')">${escHtml(label)} <span style="opacity:.7">${sortArrow(c)}</span></th>`;
+
+  return `
+    <div style="padding:10px 14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;background:#f6f8fa;border-bottom:1px solid var(--line);font-size:12px">
+      <span><b>Uploaded:</b> ${escHtml(uploaded)} by ${escHtml(snap.uploadedBy||'?')}</span>
+      <span style="color:var(--mute)">· source: ${escHtml(snap.fileName||'?')}</span>
+      <div style="flex:1"></div>
+      <span style="color:var(--mute);font-size:11px">${snap.sheets.map(s => s.sheet+': '+s.count).join(' · ')}</span>
+    </div>
+    <div style="padding:12px 14px;display:flex;gap:10px;flex-wrap:wrap">
+      ${chip('Total',   total,   '#1565c0')}
+      ${chip('Built',   nBuilt,  '#2e7d32')}
+      ${chip('Fail',    nFail,   '#c62828')}
+      ${chip('Dismant.',nDis,    '#607d8b')}
+      ${chip('Overdue', nOverdue,'#e65100')}
+    </div>
+    <div class="att-ctrls">
+      <div class="field"><label>Area</label>
+        <select onchange="inspregSetFilter('area',this.value)">
+          <option value="">— All areas —</option>
+          ${areas.map(a=>`<option value="${escHtml(a)}" ${a===INSPREG.filter.area?'selected':''}>${escHtml(a)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field"><label>Status</label>
+        <select onchange="inspregSetFilter('status',this.value)">
+          <option value="">— All statuses —</option>
+          ${statuses.map(s=>`<option value="${escHtml(s)}" ${s===INSPREG.filter.status?'selected':''}>${escHtml(s)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field" style="flex:1 1 220px"><label>Search</label>
+        <input type="text" id="inspreg-f-q" value="${escHtml(INSPREG.filter.q)}" placeholder="Tag / WO / description / person" oninput="inspregSetFilter('q',this.value)">
+      </div>
+      <div class="field"><label>&nbsp;</label>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;cursor:pointer">
+          <input type="checkbox" ${INSPREG.filter.dueOnly?'checked':''} onchange="inspregSetFilter('dueOnly',this.checked)"> Overdue only
+        </label>
+      </div>
+      <div class="spacer"></div>
+      <div style="font-size:12px;color:var(--mute);align-self:center">${rows.length} of ${total} shown</div>
+    </div>
+    <div style="overflow-x:auto;padding:0 14px 14px">
+      <table style="width:100%;border-collapse:collapse;font-size:12px">
+        <thead><tr>
+          ${th('area','Area','110px')}
+          ${th('tag','Tag','90px')}
+          ${th('wo','Work Order','120px')}
+          ${th('equipment','Equipment','120px')}
+          ${th('description','Description')}
+          ${th('responsible','Responsible','130px')}
+          ${th('dateBuilt','Built','90px')}
+          ${th('lastInsp','Last Insp.','90px')}
+          ${th('nextInsp','Next Due','90px')}
+          ${th('status','Status','110px')}
+          ${th('type','Type','110px')}
+        </tr></thead>
+        <tbody>
+          ${rows.length ? rows.map(r => {
+            const sc = inspregStatusColor(r.status);
+            const overdue = r.nextInsp && r.nextInsp <= today && !(r.status||'').toLowerCase().includes('dismant');
+            return `<tr style="border-bottom:1px solid var(--line)">
+              <td style="padding:6px 8px;font-weight:600;color:#555">${escHtml(r.area)}</td>
+              <td style="padding:6px 8px;font-weight:700">${escHtml(r.tag)}</td>
+              <td style="padding:6px 8px">${escHtml(r.wo)}</td>
+              <td style="padding:6px 8px">${escHtml(r.equipment)}</td>
+              <td style="padding:6px 8px">${escHtml(r.description)}</td>
+              <td style="padding:6px 8px">${escHtml(r.responsible)}</td>
+              <td style="padding:6px 8px">${inspregFmtDisplay(r.dateBuilt)}</td>
+              <td style="padding:6px 8px">${inspregFmtDisplay(r.lastInsp)}</td>
+              <td style="padding:6px 8px;color:${overdue?'#c62828':'inherit'};font-weight:${overdue?700:400}">${inspregFmtDisplay(r.nextInsp)}${overdue?' ⚠':''}</td>
+              <td style="padding:6px 8px"><span style="background:${sc.bg};color:${sc.fg};padding:2px 8px;border-radius:12px;font-size:11px;font-weight:700">${escHtml(r.status)}</span></td>
+              <td style="padding:6px 8px;color:#555">${escHtml(r.type)}</td>
+            </tr>`;
+          }).join('') : '<tr><td colspan="11" style="padding:30px;text-align:center;color:var(--mute)">No rows match the current filter.</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function inspregSetFilter(key, val) {
+  INSPREG.filter[key] = val;
+  inspregRender();
+  if (key === 'q') {
+    const el = document.getElementById('inspreg-f-q');
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  }
+}
+function inspregSort(col) {
+  if (INSPREG.sort.col === col) INSPREG.sort.dir = INSPREG.sort.dir === 'asc' ? 'desc' : 'asc';
+  else { INSPREG.sort.col = col; INSPREG.sort.dir = 'asc'; }
+  inspregRender();
+}
+function inspregClear() {
+  if (!INSPREG.snapshot) return;
+  if (!confirm('Clear the uploaded inspection register? You can always re-upload from the master .xlsm.')) return;
+  INSPREG.snapshot = null;
+  inspregSave();
+  inspregRender();
+}
+function inspregExportCsv() {
+  if (!INSPREG.snapshot) return;
+  const cols    = ['area','tag','wo','equipment','description','responsible','dateBuilt','lastInsp','nextInsp','status','comment','dateDis','type','material','pictures','gearList'];
+  const headers = ['Area','Tag No','Work Order','Equipment','Description','Responsible','Date Built','Last Inspection','Next Inspection','Status','Comment','Date Dismantled','Type','Material','Pictures','Gear List'];
+  const esc = v => { const s = (v == null ? '' : String(v)); return /[",\n]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s; };
+  const lines = [headers.map(esc).join(',')];
+  INSPREG.snapshot.rows.forEach(r => lines.push(cols.map(c => esc(r[c]||'')).join(',')));
+  const blob = new Blob([lines.join('\n')], { type:'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'scaffold_inspection_register_' + new Date().toISOString().slice(0,10) + '.csv';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
+}
+
 function render_timesheet(stage, tabCfg) {
   if (!TS.weekStart) {
     tsLoadCurrent();
@@ -11962,6 +12295,7 @@ function _renderStageInner(t) {
   if (t.id === 'timesheet')  { render_timesheet(stage, t); return; }
   if (t.id === 'employees')  { render_employees(stage, t); return; }
   if (t.id === 'scaffold')   { render_scaffold(stage, t); return; }
+  if (t.id === 'inspreg')    { render_inspreg(stage, t); return; }
   if (t.id === 'ccv')        { render_ccv(stage, t); return; }
   if (t.id === 'registers')  { render_registers(stage, t); return; }
   if (t.id === 'submissions'){ render_submissions(stage, t); return; }

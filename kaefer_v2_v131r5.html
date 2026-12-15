@@ -748,6 +748,9 @@ td.hr-pct:not(:empty)::after {
 .tabwrap::-webkit-scrollbar { height: 4px; }
 .tabwrap::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 2px; }
 
+/* v131r5: HR row drag-and-drop — highlight the day header being hovered over */
+.hr-drop-active { background: #2e7d32 !important; outline: 3px dashed #a5d6a7; outline-offset: -3px; }
+#hr-tbody tr[data-rowid]:hover td:first-child { color: #333 !important; }
 </style>
 </head>
 <body>
@@ -3046,6 +3049,7 @@ function render_hours(stage, tabCfg) {
       <div style="overflow-x:auto">
         <table class="dm-table" id="hr-table">
           <thead><tr>
+            <th style="width:16px" title="Drag handle column"></th>
             <th>Status</th>
             <th>Date</th>
             <th>Order</th>
@@ -3454,13 +3458,56 @@ function hrDeleteArchive(wi) {
   if (arc) arc.textContent = 'Archive (' + archive.length + ')';
 }
 
+// v131r5: HR row drag-and-drop state. Grab a row by its ⋮⋮ handle,
+// drop it on any day header to re-date it to that day.
+let HR_DRAG_ID = null;
+function hrDragStart(ev, id) {
+  HR_DRAG_ID = id;
+  try { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', id); } catch(e) {}
+  // Mark the row visually while being dragged
+  const tr = ev.target.closest && ev.target.closest('tr');
+  if (tr) tr.style.opacity = '0.4';
+}
+function hrDragEnd(ev) {
+  HR_DRAG_ID = null;
+  const tr = ev.target.closest && ev.target.closest('tr');
+  if (tr) tr.style.opacity = '';
+  // Clear any lingering drop highlights
+  document.querySelectorAll('.hr-drop-active').forEach(el => el.classList.remove('hr-drop-active'));
+}
+function hrDragOverDay(ev) {
+  ev.preventDefault();
+  ev.dataTransfer.dropEffect = 'move';
+  const td = ev.currentTarget;
+  if (td && !td.classList.contains('hr-drop-active')) td.classList.add('hr-drop-active');
+}
+function hrDragLeaveDay(ev) {
+  const td = ev.currentTarget;
+  if (td) td.classList.remove('hr-drop-active');
+}
+function hrDropOnDay(ev, targetDate) {
+  ev.preventDefault();
+  const td = ev.currentTarget;
+  if (td) td.classList.remove('hr-drop-active');
+  if (!HR_DRAG_ID || !targetDate) { HR_DRAG_ID = null; return; }
+  const r = HR.rows.find(x => x.id === HR_DRAG_ID);
+  HR_DRAG_ID = null;
+  if (!r || r.date === targetDate) return;
+  r.date = targetDate;
+  // Keep r.day (mon/tue/…) in step with the new date — the time sheet export uses it
+  const dow = new Date(targetDate + 'T00:00:00').getDay(); // 0=Sun..6=Sat
+  r.day = ['sun','mon','tue','wed','thu','fri','sat'][dow];
+  hrSave();
+  hrRender();
+}
+
 function hrRender() {
   const tb = document.getElementById('hr-tbody');
   if (!tb) return;
   // Opportunistically load the Scaffold Register so the dropdowns populate
   if (typeof SCF !== 'undefined' && !SCF.loaded && !SCF.loading) scfLoad();
   if (!HR.rows.length) {
-    tb.innerHTML = '<tr><td colspan="18" style="padding:34px;text-align:center;color:var(--mute)">No jobs loaded. Click <b>Paste from Excel</b> at the top to drop in this week\'s register.</td></tr>';
+    tb.innerHTML = '<tr><td colspan="20" style="padding:34px;text-align:center;color:var(--mute)">No jobs loaded. Click <b>Paste from Excel</b> at the top to drop in this week\'s register.</td></tr>';
     return;
   }
   const colours = hrGetColours();
@@ -3474,13 +3521,14 @@ function hrRender() {
   const renderSection = (list, banner) => {
     if (!list.length) return;
     if (banner) {
-      html += `<tr><td colspan="18" style="background:${banner.bg};color:#fff;padding:9px 12px;font-size:12px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;text-align:center;border-top:3px solid ${banner.border}">${banner.label}</td></tr>`;
+      html += `<tr><td colspan="20" style="background:${banner.bg};color:#fff;padding:9px 12px;font-size:12px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;text-align:center;border-top:3px solid ${banner.border}">${banner.label}</td></tr>`;
     }
     let lastDate = null;
     list.forEach(r => {
       if (r.date && r.date !== lastDate) {
         const dn = DAYNAMES[new Date(r.date+'T00:00:00').getDay()] || '';
-        html += `<tr><td colspan="18" style="background:#1a1a1a;color:#fff;padding:7px 12px;font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase">${dn} · ${fdDisplay(r.date)}</td></tr>`;
+        // v131r5: day header is a drop target — drag a row ⋮⋮ onto it to change its date
+        html += `<tr><td colspan="20" ondragover="hrDragOverDay(event)" ondragleave="hrDragLeaveDay(event)" ondrop="hrDropOnDay(event,'${r.date}')" style="background:#1a1a1a;color:#fff;padding:7px 12px;font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase">${dn} · ${fdDisplay(r.date)}<span style="float:right;opacity:.5;font-weight:400;font-size:10px;letter-spacing:.5px">drop a row here to move it to this day</span></td></tr>`;
         lastDate = r.date;
       }
       html += renderHrRow(r, colours, colMap);
@@ -3507,7 +3555,8 @@ function renderHrRow(r, colours, colMap) {
       ${DAYS_UP.map((d,i)=>`<option value="${DAYS[i]}" ${DAYS[i]===dayVal2?'selected':''}>${d}</option>`).join('')}
     </select>
   </div>`;
-  return `<tr>
+  return `<tr data-rowid="${r.id}">
+    <td draggable="true" ondragstart="hrDragStart(event,'${r.id}')" ondragend="hrDragEnd(event)" style="width:16px;padding:0 2px;cursor:grab;color:#999;text-align:center;font-size:14px;line-height:1;user-select:none;background:#fafafa;border-right:1px solid var(--line)" title="Drag me onto any day header to move this job to that day">⋮⋮</td>
     <td style="${rowBg};padding:4px 6px;cursor:pointer;font-weight:700;font-size:10px;text-align:center;user-select:none" onclick="hrCycleStatus('${r.id}')" title="Click to cycle job status colour">${c.label.toUpperCase()}</td>
     <td style="${rowBg};font-size:11px;white-space:nowrap"><input type="date" value="${r.date||''}" onchange="hrEditField('${r.id}','date',this.value);hrRender()" style="background:transparent;border:0;font-size:11px;color:inherit;font-weight:600;width:100%"></td>
     <td contenteditable="true" oninput="hrEditField('${r.id}','order',this.textContent)" style="${rowBg};font-size:11px">${escHtml(r.order||'')}</td>
